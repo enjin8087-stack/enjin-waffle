@@ -377,6 +377,8 @@ export class SingularityEngine {
     this.rateLimitCooldownUntil = 0;
     this.serverBackoffUntil = 0;
     this.lastClaimDispatchTime = 0;
+    this.lastReflexMs = 0;
+    this.reflexTickTimer = null;
     this.recentClaimTimestamps = [];
     this.lastRelaySig = null;
     this.lastRelayAt = 0;
@@ -445,6 +447,10 @@ export class SingularityEngine {
       minutePaceActive: paceRemaining > 0,
       minutePaceRemainingSec: paceRemaining,
       humanJitterEnabled: this.humanJitterEnabled,
+      jitterMinMs: this.jitterMinMs,
+      jitterMaxMs: this.jitterMaxMs,
+      currentReflexMs: this.isPaused ? 0 : (this.lastReflexMs || this.jitterMinMs),
+      restPollRate: 0,
       rateLimitCooldownActive: Date.now() < this.rateLimitCooldownUntil || Date.now() < this.serverBackoffUntil,
       dnsCachedHosts: this.dnsResolver.cache.size,
       claimsToday: this.claimsToday,
@@ -772,6 +778,8 @@ export class SingularityEngine {
       (this.wsClientB && this.wsClientB.readyState === 1)
     );
     this.log('ENGINE', `START armed (Epoch ${this.engineEpoch}, Filter ₹${this.minAmount}–${this.maxAmount || 'Unlimited'})`);
+    this.lastReflexMs = this.generateReflexDelay();
+    this.startReflexTelemetryTick();
     this.broadcastSse({
       type: 'ENGINE_NOTICE',
       health: wsUp ? 'HEALTHY' : 'CONNECTING',
@@ -784,6 +792,8 @@ export class SingularityEngine {
 
   pauseEngine(reason = 'USER_STOP') {
     this.isPaused = true;
+    this.stopReflexTelemetryTick();
+    this.lastReflexMs = 0;
 
     for (const timer of this.reprobeTimers.values()) {
       try { clearTimeout(timer); } catch {}
@@ -856,7 +866,26 @@ export class SingularityEngine {
     const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
     const mean = (this.jitterMinMs + this.jitterMaxMs) / 2;
     const rawDelay = Math.round(mean + z * 8.0 + (this.deviceDispersionMs % 7));
-    return Math.max(this.jitterMinMs, Math.min(this.jitterMaxMs, rawDelay));
+    const bounded = Math.max(this.jitterMinMs, Math.min(this.jitterMaxMs, rawDelay));
+    this.lastReflexMs = bounded;
+    return bounded;
+  }
+
+  startReflexTelemetryTick() {
+    this.stopReflexTelemetryTick();
+    this.reflexTickTimer = setInterval(() => {
+      if (this.isPaused) return;
+      this.generateReflexDelay();
+      this.broadcastSnapshot();
+    }, 1500);
+    if (this.reflexTickTimer.unref) this.reflexTickTimer.unref();
+  }
+
+  stopReflexTelemetryTick() {
+    if (this.reflexTickTimer) {
+      clearInterval(this.reflexTickTimer);
+      this.reflexTickTimer = null;
+    }
   }
 
   initHttp2Pool() {

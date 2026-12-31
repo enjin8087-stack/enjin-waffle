@@ -13,6 +13,11 @@ const DEFAULT_STATUS = {
   minutePaceCooldownEnabled: true,
   minutePaceActive: false,
   minutePaceRemainingSec: 0,
+  humanJitterEnabled: true,
+  jitterMinMs: 18,
+  jitterMaxMs: 55,
+  currentReflexMs: 0,
+  restPollRate: 0,
   claimsToday: 0,
   sessionWinsCount: 0,
   maxSessionWins: 3,
@@ -290,9 +295,20 @@ export default function App() {
           </form>
         ) : (
           <section className="sg-control-shell" aria-label="Singularity Controls">
-            {/* 3-Column Row: Empty Left | Big Circle START Center | Logout Right */}
+            {/* 3-Column Row: Live Poll Rate Left | Big Circle START Center | Logout Right */}
             <div className="sg-center-row">
-              <div className="sg-left-empty" aria-hidden="true" />
+              <div className="sg-left-rate">
+                <div className={`sg-rate-card ${isRunning ? 'is-running' : ''}`}>
+                  <span className="sg-rate-label">POLL RATE</span>
+                  <div className="sg-rate-value">
+                    <span className={`sg-rate-dot ${isRunning ? 'is-running' : ''}`} />
+                    <span>{isRunning ? `${status.currentReflexMs || status.jitterMinMs || 18} ms` : 'Standby'}</span>
+                  </div>
+                  <span className="sg-rate-sub">
+                    {status.restPollRate ?? 0}/s REST · {status.jitterMinMs ?? 18}–{status.jitterMaxMs ?? 55}ms
+                  </span>
+                </div>
+              </div>
 
               <div className="sg-circle-wrap">
                 <button

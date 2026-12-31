@@ -48,7 +48,11 @@ data class SingularityStatusSnapshot(
     val maxSessionWins: Int = SingularityConfig.MAX_SESSION_WINS,
     val totalFiatClaimed: Double = 0.0,
     val activeProcessingCount: Int = 0,
-    val maxProcessingCap: Int = SingularityConfig.MAX_PROCESSING_CAP
+    val maxProcessingCap: Int = SingularityConfig.MAX_PROCESSING_CAP,
+    val currentReflexMs: Long = 0L,
+    val jitterMinMs: Long = SingularityConfig.JITTER_MIN_MS,
+    val jitterMaxMs: Long = SingularityConfig.JITTER_MAX_MS,
+    val restPollRate: Int = 0
 )
 
 data class LoginResult(
@@ -131,6 +135,7 @@ class SingularityEngine(
     internal val rateLimitCooldownUntilMs = AtomicLong(0L)
     internal val serverBackoffUntilMs = AtomicLong(0L)
     internal val lastClaimDispatchMs = AtomicLong(0L)
+    private val lastReflexMs = AtomicLong(0L)
     internal val recentClaimTimestamps = ArrayDeque<Long>()
 
     private val claimsToday = AtomicInteger(0)
@@ -172,11 +177,19 @@ class SingularityEngine(
     init {
         startRenderKeepalive()
         pacerTickTask = executor.scheduleAtFixedRate({
+            var shouldNotify = false
             val paceUntil = minutePaceUntilMs.get()
             if (paceUntil > 0L) {
                 if (System.currentTimeMillis() >= paceUntil) {
                     minutePaceUntilMs.set(0L)
                 }
+                shouldNotify = true
+            }
+            if (!isPaused.get()) {
+                generateReflexDelayMs()
+                shouldNotify = true
+            }
+            if (shouldNotify) {
                 notifySnapshot()
             }
         }, 1, 1, TimeUnit.SECONDS)
@@ -201,7 +214,11 @@ class SingularityEngine(
             maxSessionWins = SingularityConfig.MAX_SESSION_WINS,
             totalFiatClaimed = totalFiatClaimed,
             activeProcessingCount = activeProcessingCount.get(),
-            maxProcessingCap = SingularityConfig.MAX_PROCESSING_CAP
+            maxProcessingCap = SingularityConfig.MAX_PROCESSING_CAP,
+            currentReflexMs = if (isPaused.get()) 0L else lastReflexMs.get().coerceAtLeast(SingularityConfig.JITTER_MIN_MS),
+            jitterMinMs = SingularityConfig.JITTER_MIN_MS,
+            jitterMaxMs = SingularityConfig.JITTER_MAX_MS,
+            restPollRate = 0
         )
     }
 
@@ -314,6 +331,7 @@ class SingularityEngine(
         engineEpoch.incrementAndGet()
         consecutiveErrors.set(0)
         sessionWinsCount.set(0)
+        generateReflexDelayMs()
         val wsUp = wsAConnected.get() || wsBConnected.get()
         listener?.onEngineNotice(
             if (wsUp) SliderHealth.HEALTHY else SliderHealth.CONNECTING,
@@ -326,6 +344,7 @@ class SingularityEngine(
 
     fun stopEngine(): SingularityStatusSnapshot {
         isPaused.set(true)
+        lastReflexMs.set(0L)
         for (future in pendingJitterTasks) {
             future.cancel(false)
         }
@@ -760,14 +779,18 @@ class SingularityEngine(
 
     internal fun generateReflexDelayMs(): Long {
         if (!SingularityConfig.HUMAN_JITTER_ENABLED || SingularityConfig.JITTER_MIN_MS >= SingularityConfig.JITTER_MAX_MS) {
-            return SingularityConfig.JITTER_MIN_MS.coerceAtLeast(0L)
+            val fixed = SingularityConfig.JITTER_MIN_MS.coerceAtLeast(0L)
+            lastReflexMs.set(fixed)
+            return fixed
         }
         val u = Random.nextDouble(0.0001, 1.0)
         val v = Random.nextDouble(0.0001, 1.0)
         val z = sqrt(-2.0 * ln(u)) * cos(2.0 * Math.PI * v)
         val mean = (SingularityConfig.JITTER_MIN_MS + SingularityConfig.JITTER_MAX_MS) / 2.0
         val raw = (mean + z * 8.0 + (deviceDispersionMs % 7L)).roundToLong()
-        return raw.coerceIn(SingularityConfig.JITTER_MIN_MS, SingularityConfig.JITTER_MAX_MS)
+        val bounded = raw.coerceIn(SingularityConfig.JITTER_MIN_MS, SingularityConfig.JITTER_MAX_MS)
+        lastReflexMs.set(bounded)
+        return bounded
     }
 
     private fun isAmountInFilter(fiatAmount: Double): Boolean {

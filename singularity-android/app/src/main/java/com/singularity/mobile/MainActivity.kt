@@ -46,6 +46,10 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private lateinit var btnSignIn: Button
 
     private lateinit var controlView: LinearLayout
+    private lateinit var rateCard: LinearLayout
+    private lateinit var rateDot: View
+    private lateinit var tvRateValue: TextView
+    private lateinit var tvRateSub: TextView
     private lateinit var borderSliderTrack: FrameLayout
     private lateinit var borderSliderBar: View
     private lateinit var btnCircleStart: LinearLayout
@@ -107,6 +111,10 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         btnSignIn = findViewById(R.id.btnSignIn)
 
         controlView = findViewById(R.id.controlView)
+        rateCard = findViewById(R.id.rateCard)
+        rateDot = findViewById(R.id.rateDot)
+        tvRateValue = findViewById(R.id.tvRateValue)
+        tvRateSub = findViewById(R.id.tvRateSub)
         borderSliderTrack = findViewById(R.id.borderSliderTrack)
         borderSliderBar = findViewById(R.id.borderSliderBar)
         btnCircleStart = findViewById(R.id.btnCircleStart)
@@ -389,6 +397,11 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             ) {
                 updateBorderSlider(SliderHealth.HEALTHY)
             }
+            rateCard.setBackgroundResource(R.drawable.bg_status_live)
+            rateDot.setBackgroundResource(R.drawable.dot_live)
+            val reflexMs = snapshot.currentReflexMs.coerceAtLeast(snapshot.jitterMinMs)
+            tvRateValue.text = "${reflexMs} ms"
+            tvRateSub.text = "${snapshot.restPollRate}/s • ${snapshot.jitterMinMs}-${snapshot.jitterMaxMs}ms"
         } else {
             btnCircleStart.setBackgroundResource(R.drawable.bg_circle_standby)
             tvCircleTitle.text = "START"
@@ -400,6 +413,10 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             } else if (currentSliderState == SliderHealth.IDLE && sliderAnimator == null) {
                 updateBorderSlider(SliderHealth.IDLE)
             }
+            rateCard.setBackgroundResource(R.drawable.bg_pill_default)
+            rateDot.setBackgroundResource(R.drawable.dot_offline)
+            tvRateValue.text = "Standby"
+            tvRateSub.text = "${snapshot.restPollRate}/s • ${snapshot.jitterMinMs}-${snapshot.jitterMaxMs}ms"
         }
 
         if (customFilterMode) {
