@@ -1,0 +1,90 @@
+package com.singularity.mobile
+
+import android.content.Context
+
+/**
+ * Process-level singleton runtime so the SingularityEngine survives Activity
+ * backgrounding, screen-off locks, and Activity recreation.
+ */
+object SingularityRuntime : SingularityEngine.Listener {
+
+    val engine: SingularityEngine by lazy {
+        SingularityEngine().also { it.listener = this }
+    }
+
+    @Volatile
+    var uiListener: SingularityEngine.Listener? = null
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    var lastWinBanner: String? = null
+        private set
+
+    fun initAppContext(context: Context) {
+        if (appContext == null) {
+            appContext = context.applicationContext
+        }
+        // Ensure singleton listener stays attached
+        engine.listener = this
+    }
+
+    fun attachUi(context: Context, listener: SingularityEngine.Listener) {
+        initAppContext(context)
+        uiListener = listener
+        listener.onSnapshot(engine.getStatusSnapshot())
+    }
+
+    fun detachUi(listener: SingularityEngine.Listener) {
+        if (uiListener === listener) {
+            uiListener = null
+        }
+    }
+
+    fun syncBackgroundService(context: Context, snapshot: SingularityStatusSnapshot = engine.getStatusSnapshot()) {
+        val ctx = context.applicationContext
+        if (snapshot.authenticated && !snapshot.isPaused) {
+            SingularityForegroundService.start(ctx)
+        } else {
+            SingularityForegroundService.stop(ctx)
+        }
+    }
+
+    override fun onSnapshot(snapshot: SingularityStatusSnapshot) {
+        val ctx = appContext
+        if (ctx != null) {
+            if (snapshot.authenticated && !snapshot.isPaused) {
+                SingularityForegroundService.updateNotification(ctx, snapshot)
+            } else {
+                SingularityForegroundService.stop(ctx)
+            }
+        }
+        uiListener?.onSnapshot(snapshot)
+    }
+
+    override fun onOrderArrived(orderId: String, fiatAmount: Double) {
+        uiListener?.onOrderArrived(orderId, fiatAmount)
+    }
+
+    override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {
+        val ctx = appContext
+        if (ctx != null) {
+            WinAudioPlayer.playWinAlert(ctx)
+            SingularityForegroundService.postWinNotification(ctx, fiatAmount, latencyMs)
+        }
+        uiListener?.onWin(orderId, fiatAmount, latencyMs)
+    }
+
+    override fun onAuthExpired(message: String) {
+        appContext?.let { SingularityForegroundService.stop(it) }
+        uiListener?.onAuthExpired(message)
+    }
+
+    override fun onEngineNotice(health: SliderHealth, message: String) {
+        if (health == SliderHealth.FATAL) {
+            appContext?.let { SingularityForegroundService.stop(it) }
+        }
+        uiListener?.onEngineNotice(health, message)
+    }
+}

@@ -867,7 +867,7 @@ class SingularityEngine(
         if (now - prevDispatch < minClaimSpacingMs) return false
 
         synchronized(recentClaimTimestamps) {
-            while (recentClaimTimestamps.isNotEmpty() && now - recentClaimTimestamps.peekFirst() >= 60_000L) {
+            while (recentClaimTimestamps.isNotEmpty() && now - (recentClaimTimestamps.peekFirst() ?: now) >= 60_000L) {
                 recentClaimTimestamps.pollFirst()
             }
             if (recentClaimTimestamps.size >= maxClaimsPerMinute) return false

@@ -99,4 +99,27 @@ class SingularitySafetyTest {
             engine.shutdown()
         }
     }
+
+    @Test
+    fun runtimeRetainsEngineStateAcrossUiDetach() {
+        val dummyListener = object : SingularityEngine.Listener {
+            override fun onSnapshot(snapshot: SingularityStatusSnapshot) {}
+            override fun onOrderArrived(orderId: String, fiatAmount: Double) {}
+            override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {}
+            override fun onAuthExpired(message: String) {}
+            override fun onEngineNotice(health: SliderHealth, message: String) {}
+        }
+        val engine = SingularityRuntime.engine
+        try {
+            engine.token = "header.payload.signaturevalue"
+            engine.isPaused.set(false)
+            SingularityRuntime.uiListener = dummyListener
+            SingularityRuntime.detachUi(dummyListener)
+
+            assertFalse(engine.isPaused.get())
+            assertTrue(engine.getStatusSnapshot().authenticated)
+        } finally {
+            engine.logout()
+        }
+    }
 }

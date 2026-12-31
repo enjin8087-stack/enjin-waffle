@@ -1,10 +1,15 @@
 package com.singularity.mobile
 
+import android.Manifest
 import android.animation.ValueAnimator
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.view.animation.LinearInterpolator
 import android.widget.Button
@@ -15,6 +20,7 @@ import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
@@ -71,6 +77,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private var currentSliderState = SliderHealth.IDLE
     private var sliderAnimator: ValueAnimator? = null
     private var activeNoticeDialog: AlertDialog? = null
+    private var promptedBatteryOptimization = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,11 +92,41 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         bindViews()
         applySafeAreaInsets()
 
-        engine = SingularityEngine()
-        engine.listener = this
+        engine = SingularityRuntime.engine
+        SingularityRuntime.attachUi(this, this)
 
         wireActions()
-        runStartupUpdateCheck()
+        requestNotificationPermissionIfNeeded()
+
+        if (engine.getStatusSnapshot().authenticated) {
+            loadingOverlay.visibility = View.GONE
+            renderSnapshot(engine.getStatusSnapshot())
+        } else {
+            runStartupUpdateCheck()
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+        }
+    }
+
+    private fun promptIgnoreBatteryOptimizationsIfNeeded() {
+        if (promptedBatteryOptimization || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        promptedBatteryOptimization = true
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val intent = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+            }
+        } catch (_: Exception) {}
     }
 
     private fun bindViews() {
@@ -214,10 +251,13 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         btnCircleStart.setOnClickListener {
             if (currentSnapshot.isPaused) {
                 updateBorderSlider(SliderHealth.HEALTHY)
-                engine.startEngine()
+                promptIgnoreBatteryOptimizationsIfNeeded()
+                val snap = engine.startEngine()
+                SingularityRuntime.syncBackgroundService(this, snap)
             } else {
                 updateBorderSlider(SliderHealth.IDLE)
-                engine.stopEngine()
+                val snap = engine.stopEngine()
+                SingularityRuntime.syncBackgroundService(this, snap)
             }
         }
 
@@ -225,7 +265,8 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             customFilterMode = false
             tvFilterFeedback.visibility = View.GONE
             updateBorderSlider(SliderHealth.IDLE)
-            engine.logout()
+            val snap = engine.logout()
+            SingularityRuntime.syncBackgroundService(this, snap)
         }
 
         tvWinsChip.setOnClickListener {
@@ -464,7 +505,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     }
 
     override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {
-        WinAudioPlayer.playWinAlert(applicationContext)
+        // Sound & notification handled at SingularityRuntime so background/screen-off wins still alert.
     }
 
     override fun onAuthExpired(message: String) {
@@ -494,7 +535,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     override fun onDestroy() {
         sliderAnimator?.cancel()
         activeNoticeDialog?.dismiss()
-        engine.shutdown()
+        SingularityRuntime.detachUi(this)
         workerExecutor.shutdownNow()
         super.onDestroy()
     }
