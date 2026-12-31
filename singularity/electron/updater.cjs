@@ -161,7 +161,7 @@ async function checkAndApplyUpdates({
   try {
     onStatus('Checking for updates...');
     const manifestRes = await fetch(`${origin}/singularity/manifest`, {
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(12000)
     });
     if (!manifestRes.ok) {
       return { ...active, updatedApp: false, relaunchingExe: false };

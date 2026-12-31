@@ -74,6 +74,7 @@ class SingularityEngine(
 ) {
     interface Listener {
         fun onSnapshot(snapshot: SingularityStatusSnapshot)
+        fun onOrderArrived(orderId: String, fiatAmount: Double)
         fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long)
         fun onAuthExpired(message: String)
         fun onEngineNotice(health: SliderHealth, message: String)
@@ -416,8 +417,8 @@ class SingularityEngine(
         return try {
             onStatus("Checking for updates...")
             val manifestClient = httpClient.newBuilder()
-                .connectTimeout(4, TimeUnit.SECONDS)
-                .readTimeout(4, TimeUnit.SECONDS)
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
                 .build()
             val req = Request.Builder().url("$origin/singularity/manifest").get().build()
             manifestClient.newCall(req).execute().use { res ->
@@ -428,17 +429,22 @@ class SingularityEngine(
 
                 val remoteCode = json.optLong("androidVersionCode", 1L)
                 val remoteName = json.optString("androidVersionName", "1.0.0")
-                val apkUrl = json.optString("androidApkUrl", "").trim()
-                if (remoteCode <= currentVersionCode || !apkUrl.startsWith("https://", ignoreCase = true)) {
+                val rawApkUrl = json.optString("androidApkUrl", "").trim()
+                val resolvedApkUrl = when {
+                    rawApkUrl.startsWith("https://", ignoreCase = true) -> rawApkUrl
+                    rawApkUrl.startsWith("/") -> "$origin$rawApkUrl"
+                    else -> ""
+                }
+                if (remoteCode <= currentVersionCode || resolvedApkUrl.isEmpty()) {
                     return AndroidUpdateResult(false)
                 }
 
                 onStatus("Downloading Singularity v$remoteName...")
                 val dlClient = httpClient.newBuilder()
-                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .connectTimeout(12, TimeUnit.SECONDS)
                     .readTimeout(60, TimeUnit.SECONDS)
                     .build()
-                val apkReq = Request.Builder().url(apkUrl).get().build()
+                val apkReq = Request.Builder().url(resolvedApkUrl).get().build()
                 dlClient.newCall(apkReq).execute().use { apkRes ->
                     if (!apkRes.isSuccessful) return AndroidUpdateResult(false)
                     val bytes = apkRes.body?.bytes() ?: return AndroidUpdateResult(false)
@@ -692,6 +698,8 @@ class SingularityEngine(
                         }
                     }
                 }
+
+                listener?.onOrderArrived(evt.id, evt.fiatAmount)
 
                 if (isPaused.get() || !isAmountInFilter(evt.fiatAmount)) return
                 if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return

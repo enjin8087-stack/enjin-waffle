@@ -36,14 +36,52 @@ export default function App() {
   const [maxInput, setMaxInput] = useState('100000');
   const [filterNotice, setFilterNotice] = useState('');
 
+  // Left slider & popup notice state
+  const [sliderPercent, setSliderPercent] = useState(22);
+  const [sliderState, setSliderState] = useState('idle'); // 'idle' | 'live' | 'wait'
+  const [sliderLabel, setSliderLabel] = useState('Ready');
+  const [noticeModal, setNoticeModal] = useState(null); // { title, message } | null
+
   useEffect(() => {
     const unsubscribe = engineClient.subscribe(
       (event) => {
         if (event.status) {
           setStatus(event.status);
+          if (!event.status.authenticated) {
+            setSliderPercent(22);
+            setSliderState('idle');
+            setSliderLabel('Ready');
+          }
+        }
+        if (event.type === 'ORDER_NEW') {
+          audio.playTiding();
         }
         if (event.type === 'CLAIM_SUCCESS') {
           audio.playWin();
+        }
+        if (event.type === 'ENGINE_NOTICE') {
+          if (event.health === 'IDLE') {
+            setSliderPercent(22);
+            setSliderState('idle');
+            setSliderLabel('Ready');
+          } else if (event.health === 'CONNECTING' || event.health === 'HEALTHY') {
+            setSliderPercent(100);
+            setSliderState('live');
+            setSliderLabel('Active');
+          } else if (event.health === 'WAIT') {
+            setSliderPercent(50);
+            setSliderState('wait');
+            setSliderLabel('Wait');
+            setNoticeModal({ title: 'Wait', message: event.message || 'Please wait while connection settles.' });
+          } else if (event.health === 'FATAL') {
+            setSliderPercent(50);
+            setSliderState('wait');
+            setSliderLabel('Wait');
+            setNoticeModal({
+              title: 'Contact Developer',
+              message: event.message || 'A critical session error occurred. Please contact the developer.'
+            });
+          }
         }
       },
       (connected) => {
@@ -85,13 +123,22 @@ export default function App() {
   const handleToggleStart = async () => {
     audio.init();
     if (status.isPaused) {
+      setSliderPercent(100);
+      setSliderState('live');
+      setSliderLabel('Active');
       await engineClient.start();
     } else {
+      setSliderPercent(22);
+      setSliderState('idle');
+      setSliderLabel('Ready');
       await engineClient.stop();
     }
   };
 
   const handleLogout = async () => {
+    setSliderPercent(22);
+    setSliderState('idle');
+    setSliderLabel('Ready');
     await engineClient.logout();
     setFilterNotice('');
   };
@@ -232,9 +279,21 @@ export default function App() {
           </form>
         ) : (
           <section className="sg-control-shell" aria-label="Singularity Controls">
-            {/* 3-Column Row: Nothing on Left | Big Circle START Center | Logout on Right */}
+            {/* 3-Column Row: Medium Blue Slider Left | Big Circle START Center | Logout Right */}
             <div className="sg-center-row">
-              <div className="sg-left-empty" aria-hidden="true" />
+              <div className="sg-left-slider-box">
+                <div className="sg-slider-track" role="progressbar" aria-valuenow={sliderPercent} aria-valuemin={0} aria-valuemax={100}>
+                  <div
+                    className={`sg-slider-fill ${sliderState === 'wait' ? 'is-wait' : ''}`}
+                    style={{ width: `${sliderPercent}%` }}
+                  >
+                    <span className={`sg-slider-thumb ${sliderState === 'wait' ? 'is-wait' : ''}`} />
+                  </div>
+                </div>
+                <span className={`sg-slider-label ${sliderState === 'wait' ? 'is-wait' : ''}`}>
+                  {sliderLabel}
+                </span>
+              </div>
 
               <div className="sg-circle-wrap">
                 <button
@@ -321,6 +380,18 @@ export default function App() {
           </section>
         )}
       </main>
+
+      {noticeModal && (
+        <div className="sg-modal-backdrop" role="dialog" aria-modal="true">
+          <div className="sg-modal-card">
+            <h3>{noticeModal.title}</h3>
+            <p>{noticeModal.message}</p>
+            <button type="button" className="sg-btn-primary" onClick={() => setNoticeModal(null)}>
+              OK
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

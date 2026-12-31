@@ -37,6 +37,7 @@ chat_session_transcript.jsonl
 # Binaries & Build Outputs
 *.exe
 *.apk
+!singularity/android-apk/Singularity.apk
 *.zip
 *.keystore
 *.jks

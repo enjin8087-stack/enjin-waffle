@@ -12,11 +12,27 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 object WinAudioPlayer {
+    fun playTiding(context: Context) {
+        Thread {
+            try {
+                playToneSequence(
+                    freqs = doubleArrayOf(880.0, 1318.51),
+                    durationsMs = intArrayOf(55, 165),
+                    volume = 0.35
+                )
+            } catch (_: Exception) {}
+        }.start()
+    }
+
     fun playWinAlert(context: Context) {
         triggerHaptic(context)
         Thread {
             try {
-                playCrystalChord()
+                playToneSequence(
+                    freqs = doubleArrayOf(1046.50, 1318.51, 1567.98),
+                    durationsMs = intArrayOf(75, 75, 120),
+                    volume = 0.45
+                )
             } catch (_: Exception) {}
         }.start()
     }
@@ -35,22 +51,22 @@ object WinAudioPlayer {
         } catch (_: Exception) {}
     }
 
-    private fun playCrystalChord() {
+    private fun playToneSequence(freqs: DoubleArray, durationsMs: IntArray, volume: Double) {
         val sampleRate = 22050
-        val noteDurationMs = 80
-        val samplesPerNote = sampleRate * noteDurationMs / 1000
-        val freqs = doubleArrayOf(1046.50, 1318.51, 1567.98)
-        val totalSamples = samplesPerNote * freqs.size
+        val counts = IntArray(freqs.size) { i -> sampleRate * durationsMs[i] / 1000 }
+        val totalSamples = counts.sum()
         val pcm = ShortArray(totalSamples)
 
+        var offset = 0
         for (n in freqs.indices) {
             val freq = freqs[n]
-            val offset = n * samplesPerNote
-            for (i in 0 until samplesPerNote) {
-                val env = 1.0 - (i.toDouble() / samplesPerNote) * 0.7
-                val sample = sin(2.0 * PI * freq * i / sampleRate) * env * 0.45
+            val len = counts[n]
+            for (i in 0 until len) {
+                val env = 1.0 - (i.toDouble() / len) * 0.78
+                val sample = sin(2.0 * PI * freq * i / sampleRate) * env * volume
                 pcm[offset + i] = (sample * Short.MAX_VALUE).toInt().toShort()
             }
+            offset += len
         }
 
         val track = AudioTrack.Builder()
@@ -73,7 +89,7 @@ object WinAudioPlayer {
 
         track.write(pcm, 0, pcm.size)
         track.play()
-        Thread.sleep((noteDurationMs * freqs.size + 60).toLong())
+        Thread.sleep((durationsMs.sum() + 60).toLong())
         track.release()
     }
 }

@@ -30,9 +30,21 @@ function buildSingularityBundle(singularityDir) {
   const exeVersion = String(process.env.SINGULARITY_EXE_VERSION || pkg.version || '1.0.0').trim();
   const exeUrl = String(process.env.SINGULARITY_EXE_URL || '').trim();
   const exeSha256 = String(process.env.SINGULARITY_EXE_SHA256 || '').trim();
-  const androidVersionCode = Number(process.env.SINGULARITY_ANDROID_VERSION_CODE || 1);
-  const androidVersionName = String(process.env.SINGULARITY_ANDROID_VERSION_NAME || '1.0.0').trim();
-  const androidApkUrl = String(process.env.SINGULARITY_ANDROID_APK_URL || '').trim();
+  const apkMetaPath = path.join(singularityDir, 'android-apk', 'metadata.json');
+  const apkFilePath = path.join(singularityDir, 'android-apk', 'Singularity.apk');
+  let metaCode = 1;
+  let metaName = '1.0.0';
+  if (fs.existsSync(apkMetaPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(apkMetaPath, 'utf8'));
+      if (m.versionCode) metaCode = Number(m.versionCode);
+      if (m.versionName) metaName = String(m.versionName);
+    } catch {}
+  }
+  const hasLocalApk = fs.existsSync(apkFilePath);
+  const androidVersionCode = Number(process.env.SINGULARITY_ANDROID_VERSION_CODE || metaCode);
+  const androidVersionName = String(process.env.SINGULARITY_ANDROID_VERSION_NAME || metaName).trim();
+  const androidApkUrl = String(process.env.SINGULARITY_ANDROID_APK_URL || (hasLocalApk ? '/singularity/android.apk' : '')).trim();
 
   const files = {};
   collectFilesRecursive(singularityDir, 'dist', files);
@@ -78,6 +90,24 @@ function createSingularityUpdateHandler(options = {}) {
 
   return function handleSingularityUpdateRequest(pathname, req, res) {
     if (req.method !== 'GET') return false;
+    if (pathname === '/singularity/android.apk') {
+      const apkFilePath = path.join(singularityDir, 'android-apk', 'Singularity.apk');
+      if (!fs.existsSync(apkFilePath)) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Android APK not available on server' }));
+        return true;
+      }
+      const stat = fs.statSync(apkFilePath);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': stat.size,
+        'Content-Disposition': 'attachment; filename="Singularity.apk"',
+        'Cache-Control': 'no-store'
+      });
+      fs.createReadStream(apkFilePath).pipe(res);
+      return true;
+    }
+
     if (pathname !== '/singularity/manifest' && pathname !== '/singularity/bundle') {
       return false;
     }

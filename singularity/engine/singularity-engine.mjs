@@ -575,13 +575,23 @@ export class SingularityEngine {
 
   startEngine() {
     if (!this.token) {
+      this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Session missing. Please sign in again.' });
       return { ok: false, error: 'Sign in first before starting.' };
     }
     this.isPaused = false;
     this.engineEpoch += 1;
     this.consecutiveErrors = 0;
     this.sessionWinsCount = 0;
+    const wsUp = Boolean(
+      (this.wsClient && this.wsClient.readyState === 1) ||
+      (this.wsClientB && this.wsClientB.readyState === 1)
+    );
     this.log('ENGINE', `START armed (Epoch ${this.engineEpoch}, Filter ₹${this.minAmount}–${this.maxAmount || 'Unlimited'})`);
+    this.broadcastSse({
+      type: 'ENGINE_NOTICE',
+      health: wsUp ? 'HEALTHY' : 'CONNECTING',
+      message: wsUp ? 'Active' : 'Connecting...'
+    });
     this.broadcastSnapshot();
     this.evaluateBufferedOrders();
     return { ok: true, status: this.getStatusSnapshot() };
@@ -608,6 +618,9 @@ export class SingularityEngine {
     this.recentOrders.clear();
 
     this.log('ENGINE', `STOP paused (${reason}) [Epoch ${this.engineEpoch}]`);
+    if (reason === 'USER_STOP' || reason === 'USER_LOGOUT') {
+      this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'IDLE', message: 'Standby' });
+    }
     this.broadcastSnapshot();
     return { ok: true, status: this.getStatusSnapshot() };
   }
@@ -777,6 +790,9 @@ export class SingularityEngine {
       if (isA) this.wsHandshakeFailures = 0;
       else this.wsHandshakeFailuresB = 0;
       this.log('WS', `Socket [${slot}] connected (0 REST polling)`);
+      if (!this.isPaused) {
+        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'HEALTHY', message: 'Active' });
+      }
       this.broadcastSnapshot();
 
       const timer = setInterval(() => {
@@ -952,6 +968,8 @@ export class SingularityEngine {
     if (this.recentOrders.size > 25) {
       this.recentOrders.delete(this.recentOrders.keys().next().value);
     }
+
+    this.broadcastSse({ type: 'ORDER_NEW', order: { id: payoutId, fiatAmount } });
 
     if (this.isPaused || !this.isAmountInFilter(fiatAmount)) return;
     if (this.activeProcessingCount >= this.maxProcessingCap) return;
@@ -1143,11 +1161,16 @@ export class SingularityEngine {
         } else if (statusCode === 424 || lower.includes('simultaneous')) {
           this.failedIds.set(orderId, Date.now() + 60000);
           this.simultaneousCooldownUntil = Date.now() + 15000;
+          this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Wait — exchange simultaneous cooldown (15s)' });
           this.pivotToNextOrder(orderId);
         } else if (isAuthErr) {
           this.consecutiveErrors += 1;
           this.failedIds.set(orderId, Date.now() + 20000);
-          if (this.username && this.password) {
+          if (this.consecutiveErrors >= this.maxConsecutiveErrors || !this.username || !this.password) {
+            this.pauseEngine('AUTH_FATAL');
+            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: `Session rejected (${statusCode}). Please contact the developer.` });
+          } else {
+            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Wait — refreshing session safely' });
             this.renewTokenOverlapping().catch(() => {});
           }
         } else {
@@ -1155,8 +1178,9 @@ export class SingularityEngine {
           this.pivotToNextOrder(orderId);
         }
 
-        if (this.consecutiveErrors >= this.maxConsecutiveErrors) {
+        if (this.consecutiveErrors >= this.maxConsecutiveErrors && !this.isPaused) {
           this.pauseEngine('CONSECUTIVE_ERRORS');
+          this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Multiple wire errors detected. Stopped safely. Please contact the developer.' });
         }
       });
 

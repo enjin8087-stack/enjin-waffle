@@ -48,6 +48,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private lateinit var controlView: LinearLayout
     private lateinit var leftSliderTrack: FrameLayout
     private lateinit var leftSliderFill: View
+    private lateinit var leftSliderThumb: View
     private lateinit var tvSliderLabel: TextView
     private lateinit var btnCircleStart: LinearLayout
     private lateinit var tvCircleTitle: TextView
@@ -65,7 +66,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
 
     private var customFilterMode = false
     private var currentSnapshot = SingularityStatusSnapshot()
-    private var currentSliderFraction = 0f
+    private var currentSliderFraction = 0.22f
     private var sliderAnimator: ValueAnimator? = null
     private var activeNoticeDialog: AlertDialog? = null
 
@@ -110,6 +111,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         controlView = findViewById(R.id.controlView)
         leftSliderTrack = findViewById(R.id.leftSliderTrack)
         leftSliderFill = findViewById(R.id.leftSliderFill)
+        leftSliderThumb = findViewById(R.id.leftSliderThumb)
         tvSliderLabel = findViewById(R.id.tvSliderLabel)
         btnCircleStart = findViewById(R.id.btnCircleStart)
         tvCircleTitle = findViewById(R.id.tvCircleTitle)
@@ -198,7 +200,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
                     } else {
                         etPassword.setText("")
                         etTwoFactor.setText("")
-                        animateLeftSlider(0f, isWait = false, label = "Idle")
+                        animateLeftSlider(0.22f, isWait = false, label = "Ready")
                         result.snapshot?.let { renderSnapshot(it) }
                     }
                 }
@@ -210,7 +212,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
                 animateLeftSlider(1f, isWait = false, label = "Active")
                 engine.startEngine()
             } else {
-                animateLeftSlider(0f, isWait = false, label = "Idle")
+                animateLeftSlider(0.22f, isWait = false, label = "Ready")
                 engine.stopEngine()
             }
         }
@@ -218,7 +220,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         btnLogout.setOnClickListener {
             customFilterMode = false
             tvFilterFeedback.visibility = View.GONE
-            animateLeftSlider(0f, isWait = false, label = "Idle")
+            animateLeftSlider(0.22f, isWait = false, label = "Ready")
             engine.logout()
         }
 
@@ -259,10 +261,13 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private fun animateLeftSlider(targetFraction: Float, isWait: Boolean, label: String) {
         tvSliderLabel.text = label
         tvSliderLabel.setTextColor(
-            ContextCompat.getColor(this, if (isWait) R.color.sg_warn_text else R.color.sg_muted)
+            if (isWait) ContextCompat.getColor(this, R.color.sg_warn_text) else 0xFF3B82F6.toInt()
         )
         leftSliderFill.setBackgroundResource(
             if (isWait) R.drawable.bg_slider_fill_wait else R.drawable.bg_slider_fill_live
+        )
+        leftSliderThumb.setBackgroundResource(
+            if (isWait) R.drawable.dot_slider_wait else R.drawable.dot_slider_blue
         )
 
         sliderAnimator?.cancel()
@@ -285,9 +290,14 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             leftSliderTrack.post { applySliderWidth(fraction) }
             return
         }
+        val fillWidth = (trackWidth * fraction.coerceIn(0f, 1f)).toInt().coerceAtLeast(16)
         val lp = leftSliderFill.layoutParams
-        lp.width = (trackWidth * fraction.coerceIn(0f, 1f)).toInt()
+        lp.width = fillWidth
         leftSliderFill.layoutParams = lp
+
+        val thumbW = leftSliderThumb.width.takeIf { it > 0 } ?: 24
+        val maxX = (trackWidth - thumbW).coerceAtLeast(0).toFloat()
+        leftSliderThumb.translationX = ((fillWidth - thumbW / 2f).coerceIn(0f, maxX))
     }
 
     private fun showNoticePopup(title: String, message: String) {
@@ -373,8 +383,8 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             tvCircleTitle.setTextColor(ContextCompat.getColor(this, R.color.sg_text))
             tvCircleSub.text = "Standby"
             tvCircleSub.setTextColor(ContextCompat.getColor(this, R.color.sg_muted))
-            if (currentSliderFraction > 0f && tvSliderLabel.text != "Wait") {
-                animateLeftSlider(0f, isWait = false, label = "Idle")
+            if (tvSliderLabel.text != "Wait") {
+                applySliderWidth(currentSliderFraction.coerceAtLeast(0.22f))
             }
         }
 
@@ -418,6 +428,10 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         runOnUiThread { renderSnapshot(snapshot) }
     }
 
+    override fun onOrderArrived(orderId: String, fiatAmount: Double) {
+        WinAudioPlayer.playTiding(applicationContext)
+    }
+
     override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {
         WinAudioPlayer.playWinAlert(applicationContext)
     }
@@ -432,7 +446,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     override fun onEngineNotice(health: SliderHealth, message: String) {
         runOnUiThread {
             when (health) {
-                SliderHealth.IDLE -> animateLeftSlider(0f, isWait = false, label = "Idle")
+                SliderHealth.IDLE -> animateLeftSlider(0.22f, isWait = false, label = "Ready")
                 SliderHealth.CONNECTING, SliderHealth.HEALTHY -> animateLeftSlider(1f, isWait = false, label = "Active")
                 SliderHealth.WAIT -> {
                     animateLeftSlider(0.5f, isWait = true, label = "Wait")
