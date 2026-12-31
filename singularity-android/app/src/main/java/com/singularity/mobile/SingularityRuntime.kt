@@ -22,12 +22,16 @@ object SingularityRuntime : SingularityEngine.Listener {
     var lastWinBanner: String? = null
         private set
 
+    @Volatile
+    var hasCheckedUpdatesThisProcess: Boolean = false
+
     fun initAppContext(context: Context) {
         if (appContext == null) {
             appContext = context.applicationContext
         }
-        // Ensure singleton listener stays attached
+        // Ensure singleton listener stays attached and restore any persisted session
         engine.listener = this
+        engine.attachPersistence(context.applicationContext)
     }
 
     fun attachUi(context: Context, listener: SingularityEngine.Listener) {

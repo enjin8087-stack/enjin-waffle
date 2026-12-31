@@ -120,6 +120,12 @@ class SingularitySafetyTest {
             assertTrue(engine.getStatusSnapshot().authenticated)
         } finally {
             engine.logout()
+            assertFalse(engine.getStatusSnapshot().authenticated)
         }
+
+        val standalone = SingularityEngine(renderUrl = "")
+        standalone.token = "header.payload.signaturevalue"
+        standalone.shutdown()
+        assertTrue(standalone.getStatusSnapshot().authenticated)
     }
 }

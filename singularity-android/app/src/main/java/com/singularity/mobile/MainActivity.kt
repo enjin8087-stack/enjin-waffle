@@ -102,11 +102,17 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         wireActions()
         requestNotificationPermissionIfNeeded()
 
-        if (engine.getStatusSnapshot().authenticated) {
+        val initialSnap = engine.getStatusSnapshot()
+        if (initialSnap.authenticated && !initialSnap.isPaused) {
             loadingOverlay.visibility = View.GONE
-            renderSnapshot(engine.getStatusSnapshot())
-        } else {
+            renderSnapshot(initialSnap)
+            SingularityRuntime.syncBackgroundService(this, initialSnap)
+        } else if (!SingularityRuntime.hasCheckedUpdatesThisProcess) {
+            SingularityRuntime.hasCheckedUpdatesThisProcess = true
             runStartupUpdateCheck()
+        } else {
+            loadingOverlay.visibility = View.GONE
+            renderSnapshot(initialSnap)
         }
     }
 

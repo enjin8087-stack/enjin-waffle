@@ -63,7 +63,8 @@ test('SingularityEngine relays ONLY token/account to Render and handles full PC 
     port: 0,
     targetOrigin: 'https://127.0.0.1:1', // Never hit real exchange in unit test
     renderUrl: `http://127.0.0.1:${renderPort}`,
-    renderEndpoint: '/token'
+    renderEndpoint: '/token',
+    sessionFile: null
   });
 
   // Stub network socket openers so unit test stays offline
@@ -165,7 +166,8 @@ test('SingularityEngine falls back to legacy /admin/users/vault/save when old Re
   const engine = new SingularityEngine({
     port: 0,
     renderUrl: `http://127.0.0.1:${port}`,
-    renderEndpoint: '/token'
+    renderEndpoint: '/token',
+    sessionFile: null
   });
   engine.initHttp2Pool = () => {};
   engine.initWebSocket = () => {};
@@ -243,7 +245,7 @@ test('Singularity OTA updater downloads, verifies SHA-256, and stages newer app 
 });
 
 test('Anti-collision defaults: single WS, single H2, stochastic jitter, stable UAs, and forbidden-path guard', () => {
-  const engine = new SingularityEngine({ port: 0, renderUrl: '' });
+  const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null });
   assert.equal(engine.dualWebSocketEnabled, false);
   assert.equal(engine.h2PoolSize, 1);
   assert.equal(engine.humanJitterEnabled, true);
@@ -297,7 +299,7 @@ test('CachedDnsResolver caches IPv4 records, avoids repeated lookups, and invali
 });
 
 test('Rate-limit (429), overload (503), safe 423 discard, and per-minute budget protect servers', () => {
-  const engine = new SingularityEngine({ port: 0, renderUrl: '' });
+  const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null });
   engine.initHttp2Pool = () => {};
   engine.initWebSocket = () => {};
   engine.h2Pool = [{ destroyed: false, closed: false, request: () => { throw new Error('stub'); } }];
@@ -332,4 +334,48 @@ test('Rate-limit (429), overload (503), safe 423 discard, and per-minute budget 
   engine.recentClaimTimestamps = [now - 1000, now - 500, now - 200];
   engine.lastClaimDispatchTime = now - 1000;
   assert.equal(engine.dispatchClaimSingleBuffer('order-dddddddd', 25000, engine.engineEpoch), false);
+});
+
+test('Session persists across stopServer/restart and clears ONLY on explicit logout', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'singularity-session-'));
+  const sessionFile = path.join(tempDir, 'session.json');
+  const jwt = makeFakeJwt('persistent_pc_user');
+
+  const engine1 = new SingularityEngine({ port: 0, renderUrl: '', sessionFile });
+  engine1.initHttp2Pool = () => {};
+  engine1.initWebSocket = () => {};
+  await engine1.startServer();
+
+  try {
+    await engine1.activateSession(jwt, 'sid=abc');
+    engine1.updateFilter({ minAmount: 15000, maxAmount: 65000, minutePaceCooldownEnabled: false });
+    assert.ok(fs.existsSync(sessionFile));
+  } finally {
+    await engine1.stopServer();
+  }
+
+  // Session file MUST still exist after stopServer (app close)
+  assert.ok(fs.existsSync(sessionFile));
+
+  const engine2 = new SingularityEngine({ port: 0, renderUrl: '', sessionFile });
+  engine2.initHttp2Pool = () => {};
+  engine2.initWebSocket = () => {};
+  await engine2.startServer();
+
+  try {
+    const snap = engine2.getStatusSnapshot();
+    assert.equal(snap.authenticated, true);
+    assert.equal(snap.username, 'persistent_pc_user');
+    assert.equal(snap.minAmount, 15000);
+    assert.equal(snap.maxAmount, 65000);
+    assert.equal(snap.minutePaceCooldownEnabled, false);
+
+    // Explicit logout MUST clear session file
+    engine2.logout();
+    assert.equal(fs.existsSync(sessionFile), false);
+    assert.equal(engine2.getStatusSnapshot().authenticated, false);
+  } finally {
+    await engine2.stopServer();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });

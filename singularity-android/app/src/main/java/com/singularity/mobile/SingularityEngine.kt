@@ -1,5 +1,7 @@
 package com.singularity.mobile
 
+import android.content.Context
+import android.content.SharedPreferences
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
@@ -119,6 +121,7 @@ class SingularityEngine(
     @Volatile private var username: String? = null
     @Volatile private var password: String? = null
     @Volatile private var totpCode: String? = null
+    @Volatile private var prefs: SharedPreferences? = null
     @Volatile private var tokenExpiryMs: Long = 0L
 
     internal val isPaused = AtomicBoolean(true)
@@ -345,11 +348,81 @@ class SingularityEngine(
         minutePaceUntilMs.set(0L)
 
         relayTokenToRenderAsync()
+        persistSession(wasRunning = false)
         scheduleTokenRenewal()
         initWebSockets()
         val snap = getStatusSnapshot()
         notifySnapshot()
         return LoginResult(true, snapshot = snap)
+    }
+
+    fun attachPersistence(context: Context): Boolean {
+        if (prefs == null) {
+            prefs = context.applicationContext.getSharedPreferences("singularity_session_prefs", Context.MODE_PRIVATE)
+        }
+        return restorePersistedSessionIfNeeded()
+    }
+
+    private fun persistSession(wasRunning: Boolean? = null) {
+        val sp = prefs ?: return
+        val tok = token ?: return
+        sp.edit().apply {
+            putString("token", tok)
+            putString("cookies", cookies)
+            putString("username", username)
+            putString("password", password)
+            putString("totpCode", totpCode)
+            putLong("tokenExpiryMs", tokenExpiryMs)
+            putLong("minAmount", minAmount)
+            putLong("maxAmount", maxAmount)
+            putBoolean("minutePaceCooldownEnabled", minutePaceCooldownEnabled)
+            if (wasRunning != null) {
+                putBoolean("wasRunning", wasRunning)
+            }
+            apply()
+        }
+    }
+
+    private fun clearPersistedSession() {
+        prefs?.edit()?.clear()?.apply()
+    }
+
+    fun shouldAutoResumeAfterProcessRestart(): Boolean {
+        return prefs?.getBoolean("wasRunning", false) == true && !token.isNullOrBlank()
+    }
+
+    private fun restorePersistedSessionIfNeeded(): Boolean {
+        if (!token.isNullOrBlank()) return true
+        val sp = prefs ?: return false
+        val savedToken = sp.getString("token", null)?.trim().orEmpty()
+        if (savedToken.isEmpty() || !savedToken.contains('.')) return false
+
+        val jwtPayload = SingularityProtocol.decodeJwtPayload(savedToken)
+        username = sp.getString("username", null)?.ifBlank { null }
+            ?: jwtPayload?.optString("sub", "")?.ifEmpty { null }
+        password = sp.getString("password", null)
+        totpCode = sp.getString("totpCode", null)
+        cookies = sp.getString("cookies", null)
+        tokenExpiryMs = sp.getLong("tokenExpiryMs", SingularityProtocol.extractTokenExpiryMs(savedToken))
+
+        val savedMin = sp.getLong("minAmount", SingularityConfig.DEFAULT_MIN_AMOUNT)
+        val savedMax = sp.getLong("maxAmount", SingularityConfig.DEFAULT_MAX_AMOUNT)
+        val (mn, mx) = SingularityProtocol.normalizeFilterBounds(savedMin.toString(), savedMax.toString())
+        minAmount = mn
+        maxAmount = mx
+        minutePaceCooldownEnabled = sp.getBoolean("minutePaceCooldownEnabled", true)
+
+        token = savedToken
+        isPaused.set(true)
+
+        if (tokenExpiryMs <= System.currentTimeMillis() + 120_000L && !username.isNullOrBlank() && !password.isNullOrBlank()) {
+            executor.execute { renewTokenOverlapping() }
+        } else {
+            scheduleTokenRenewal()
+        }
+        initWebSockets()
+        notifySnapshot()
+        return true
     }
 
     fun startEngine(): SingularityStatusSnapshot {
@@ -362,6 +435,7 @@ class SingularityEngine(
         consecutiveErrors.set(0)
         sessionWinsCount.set(0)
         generateReflexDelayMs()
+        persistSession(wasRunning = true)
         val wsUp = wsAConnected.get() || wsBConnected.get()
         listener?.onEngineNotice(
             if (wsUp) SliderHealth.HEALTHY else SliderHealth.CONNECTING,
@@ -375,6 +449,7 @@ class SingularityEngine(
     fun stopEngine(): SingularityStatusSnapshot {
         isPaused.set(true)
         lastReflexMs.set(0L)
+        persistSession(wasRunning = false)
         for (future in pendingJitterTasks) {
             future.cancel(false)
         }
@@ -423,6 +498,7 @@ class SingularityEngine(
         if (paceEnabled != null) {
             minutePaceCooldownEnabled = paceEnabled
         }
+        persistSession()
         notifySnapshot()
         if (!isPaused.get() && !token.isNullOrBlank()) {
             evaluateBufferedOrders()
@@ -458,13 +534,17 @@ class SingularityEngine(
         failedIds.clear()
         recentOrders.clear()
         quarantinedInFlight.clear()
+        clearPersistedSession()
 
         notifySnapshot()
         return getStatusSnapshot()
     }
 
     fun shutdown() {
-        logout()
+        stopEngine()
+        renewalTask?.cancel(false)
+        renewalTask = null
+        closeWebSockets()
         keepaliveTask?.cancel(false)
         pacerTickTask?.cancel(false)
         executor.shutdownNow()

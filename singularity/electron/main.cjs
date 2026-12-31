@@ -90,7 +90,8 @@ async function startEmbeddedEngine(appDir, runtimeCfg) {
     port: runtimeCfg.config?.enginePort || 5184,
     renderUrl: runtimeCfg.renderUrl,
     renderEndpoint: runtimeCfg.renderEndpoint,
-    renderKey: runtimeCfg.renderKey
+    renderKey: runtimeCfg.renderKey,
+    sessionFile: path.join(app.getPath('userData'), 'singularity-session.json')
   });
 
   try {

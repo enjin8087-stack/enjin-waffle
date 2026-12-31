@@ -333,6 +333,9 @@ export class SingularityEngine {
     this.pathSuffix = '/accept';
 
     // Session state
+    this.sessionFile = options.sessionFile !== undefined
+      ? options.sessionFile
+      : path.join(os.homedir(), '.singularity-pc', 'session.json');
     this.token = null;
     this.cookies = null;
     this.username = null;
@@ -704,6 +707,7 @@ export class SingularityEngine {
     this.minutePaceUntil = 0;
 
     this.log('AUTH', `Session active for ${this.username || 'Trader'}`);
+    this.saveSessionToDisk();
     try {
       const host = new URL(this.targetOrigin).hostname;
       this.dnsResolver.resolve(host).catch(() => {});
@@ -715,6 +719,86 @@ export class SingularityEngine {
     this.broadcastSnapshot();
 
     return { ok: true, status: 200, snapshot: this.getStatusSnapshot() };
+  }
+
+  saveSessionToDisk() {
+    if (!this.sessionFile || !this.token) return;
+    try {
+      fs.mkdirSync(path.dirname(this.sessionFile), { recursive: true });
+      const data = {
+        token: this.token,
+        cookies: this.cookies || null,
+        username: this.username || null,
+        password: this.password || null,
+        totpCode: this.totpCode || null,
+        tokenExpiry: this.tokenExpiry || 0,
+        minAmount: this.minAmount,
+        maxAmount: this.maxAmount,
+        minutePaceCooldownEnabled: this.minutePaceCooldownEnabled,
+        humanJitterEnabled: this.humanJitterEnabled,
+        savedAt: new Date().toISOString()
+      };
+      fs.writeFileSync(this.sessionFile, JSON.stringify(data, null, 2), 'utf8');
+    } catch {}
+  }
+
+  clearSavedSession() {
+    if (!this.sessionFile) return;
+    try {
+      if (fs.existsSync(this.sessionFile)) {
+        fs.unlinkSync(this.sessionFile);
+      }
+    } catch {}
+  }
+
+  restoreSessionFromDisk() {
+    if (!this.sessionFile || !fs.existsSync(this.sessionFile)) return false;
+    try {
+      const raw = fs.readFileSync(this.sessionFile, 'utf8');
+      const data = JSON.parse(raw);
+      const savedToken = typeof data?.token === 'string' ? data.token.trim() : '';
+      if (!savedToken || !savedToken.includes('.')) return false;
+
+      if (data.minAmount !== undefined || data.maxAmount !== undefined) {
+        const bounds = normalizeFilterBounds(data.minAmount, data.maxAmount, this.minAmount, this.maxAmount);
+        this.minAmount = bounds.minAmount;
+        this.maxAmount = bounds.maxAmount;
+      }
+      if (typeof data.minutePaceCooldownEnabled === 'boolean') {
+        this.minutePaceCooldownEnabled = data.minutePaceCooldownEnabled;
+      }
+      if (typeof data.humanJitterEnabled === 'boolean') {
+        this.humanJitterEnabled = data.humanJitterEnabled;
+        this.jitterMinMs = data.humanJitterEnabled ? SINGULARITY_CONFIG.jitterMinMs : 0;
+        this.jitterMaxMs = data.humanJitterEnabled ? SINGULARITY_CONFIG.jitterMaxMs : 0;
+      }
+
+      this.username = data.username || decodeJwtPayload(savedToken)?.sub || null;
+      this.password = data.password || null;
+      this.totpCode = data.totpCode || null;
+      this.token = savedToken;
+      this.cookies = data.cookies || null;
+      this.tokenExpiry = Number(data.tokenExpiry) || extractTokenExpiryMs(savedToken);
+      this.isPaused = true;
+
+      this.log('AUTH', `Restored persisted session for ${this.username || 'Trader'}`);
+      try {
+        const host = new URL(this.targetOrigin).hostname;
+        this.dnsResolver.resolve(host).catch(() => {});
+      } catch {}
+
+      if (this.tokenExpiry <= Date.now() + 120000 && this.username && this.password) {
+        this.renewTokenOverlapping().catch(() => {});
+      } else {
+        this.scheduleTokenRenewal();
+      }
+      this.initHttp2Pool();
+      this.initWebSocket();
+      this.broadcastSnapshot();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   logout() {
@@ -749,7 +833,16 @@ export class SingularityEngine {
     this.quarantinedInFlight.clear();
 
     this.log('AUTH', 'Logged out and cleared local session.');
+    this.clearSavedSession();
     this.broadcastSnapshot();
+  }
+
+  closeConnectionsForAppExit() {
+    this.pauseEngine('APP_CLOSE');
+    clearTimeout(this.renewalTimer);
+    this.renewalTimer = null;
+    this.closeWebSockets();
+    this.closeHttp2Pool();
   }
 
   scheduleTokenRenewal() {
@@ -854,6 +947,7 @@ export class SingularityEngine {
       this.jitterMaxMs = humanJitterEnabled ? SINGULARITY_CONFIG.jitterMaxMs : 0;
     }
     this.log('FILTER', `Updated: ₹${this.minAmount} – ${this.maxAmount > 0 ? `₹${this.maxAmount}` : 'Unlimited'} | 60s Pacer=${this.minutePaceCooldownEnabled}`);
+    this.saveSessionToDisk();
     this.broadcastSnapshot();
     if (!this.isPaused && this.token) {
       this.evaluateBufferedOrders();
@@ -1612,6 +1706,7 @@ export class SingularityEngine {
         this.server.removeListener('error', onError);
         const addr = this.server.address();
         this.port = typeof addr === 'object' && addr ? addr.port : this.port;
+        this.restoreSessionFromDisk();
         this.startRenderKeepalive();
         this.log('IPC', `Local PC Engine listening on http://127.0.0.1:${this.port}`);
         resolve(this.server);
@@ -1621,7 +1716,8 @@ export class SingularityEngine {
 
   stopServer() {
     this.stopRenderKeepalive();
-    this.logout();
+    // Preserve persisted session across app closes; only explicit /logout clears session.
+    this.closeConnectionsForAppExit();
     if (!this.server) return Promise.resolve();
     return new Promise((resolve) => {
       this.server.close(() => {

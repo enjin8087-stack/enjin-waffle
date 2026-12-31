@@ -36,7 +36,10 @@ class SingularityForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val snap = SingularityRuntime.engine.getStatusSnapshot()
+        var snap = SingularityRuntime.engine.getStatusSnapshot()
+        if (snap.isPaused && SingularityRuntime.engine.shouldAutoResumeAfterProcessRestart()) {
+            snap = SingularityRuntime.engine.startEngine()
+        }
         if (!snap.authenticated || snap.isPaused) {
             stopSelfSafely()
             return START_NOT_STICKY
