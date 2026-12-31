@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: singularity-relay
+    runtime: node
+    region: frankfurt
+    plan: free
+    buildCommand: npm install --omit=dev && cd singularity && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install && npm run build
+    startCommand: node engine/hft-sniper-engine.cjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.13.0
+      - key: NODE_ENV
+        value: production
+      - key: TOKEN_RELAY_ONLY
+        value: "true"
+      - key: PORT
+        sync: false
+      - key: BACKUP_BOT_TOKEN
+        sync: false
+      - key: BACKUP_CHAT_ID
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: OWNER_CHAT_ID
+        sync: false
+      - key: STORE_KEY
+        sync: false
+      - key: SINGULARITY_EXE_VERSION
+        sync: false
+      - key: SINGULARITY_EXE_URL
+        sync: false
+      - key: SINGULARITY_EXE_SHA256
+        sync: false

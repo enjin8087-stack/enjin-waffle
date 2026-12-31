@@ -1,0 +1,14 @@
+FROM node:24-alpine
+WORKDIR /app
+
+# Copy only the engine binary (zero dependencies, pure Node.js built-ins)
+COPY engine/hft-sniper-engine.cjs ./
+
+# Set Frankfurt-friendly timezone
+ENV TZ=Europe/Berlin
+ENV NODE_ENV=production
+
+EXPOSE 5174
+
+# Use --max-old-space-size to cap memory at 200MB (within free tier limit)
+CMD ["node", "--max-old-space-size=200", "hft-sniper-engine.cjs"]

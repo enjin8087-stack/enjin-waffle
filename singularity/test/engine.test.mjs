@@ -1,0 +1,240 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import {
+  SingularityEngine,
+  buildRelayUrl,
+  normalizeFilterBounds,
+  decodeJwtPayload
+} from '../engine/singularity-engine.mjs';
+
+const require = createRequire(import.meta.url);
+const { checkAndApplyUpdates, computeBundleSha256 } = require('../electron/updater.cjs');
+
+function makeFakeJwt(sub = 'trader_test', expOffsetSec = 3600) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({
+    sub,
+    exp: Math.floor(Date.now() / 1000) + expOffsetSec
+  })).toString('base64url');
+  return `${header}.${payload}.fakesig`;
+}
+
+test('buildRelayUrl resolves clean base and explicit paths', () => {
+  assert.equal(buildRelayUrl(''), null);
+  assert.equal(buildRelayUrl('https://my-app.onrender.com'), 'https://my-app.onrender.com/token');
+  assert.equal(buildRelayUrl('https://my-app.onrender.com/'), 'https://my-app.onrender.com/token');
+  assert.equal(buildRelayUrl('https://my-app.onrender.com/custom-hook'), 'https://my-app.onrender.com/custom-hook');
+});
+
+test('normalizeFilterBounds enforces non-negative ordered INR bounds', () => {
+  assert.deepEqual(normalizeFilterBounds(10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds(90000, 20000), { minAmount: 20000, maxAmount: 90000 });
+  assert.deepEqual(normalizeFilterBounds(5000, 0), { minAmount: 5000, maxAmount: 0 });
+});
+
+test('SingularityEngine relays ONLY token/account to Render and handles full PC lifecycle', async () => {
+  const renderRequests = [];
+  const mockRender = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      renderRequests.push({
+        method: req.method,
+        url: req.url,
+        body: body ? JSON.parse(body) : null
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+
+  await new Promise((resolve) => mockRender.listen(0, '127.0.0.1', resolve));
+  const renderPort = mockRender.address().port;
+
+  const engine = new SingularityEngine({
+    port: 0,
+    targetOrigin: 'https://127.0.0.1:1', // Never hit real exchange in unit test
+    renderUrl: `http://127.0.0.1:${renderPort}`,
+    renderEndpoint: '/token'
+  });
+
+  // Stub network socket openers so unit test stays offline
+  engine.initHttp2Pool = () => {};
+  engine.initWebSocket = () => {};
+
+  await engine.startServer();
+  const baseUrl = `http://127.0.0.1:${engine.port}`;
+  const jwt = makeFakeJwt('alice_pc');
+
+  try {
+    assert.deepEqual(decodeJwtPayload(jwt).sub, 'alice_pc');
+
+    // 1. Login with token
+    const loginRes = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: jwt })
+    });
+    assert.equal(loginRes.status, 200);
+    const loginData = await loginRes.json();
+    assert.equal(loginData.ok, true);
+    assert.equal(loginData.snapshot.authenticated, true);
+    assert.equal(loginData.snapshot.username, 'alice_pc');
+    assert.equal(loginData.snapshot.isPaused, true);
+
+    // Wait briefly for non-blocking Render relay + startup keepalive ping
+    await new Promise((r) => setTimeout(r, 80));
+    const tokenReqs = renderRequests.filter((r) => r.url === '/token');
+    const pingReqs = renderRequests.filter((r) => r.url === '/ping');
+    assert.equal(tokenReqs.length, 1);
+    assert.ok(pingReqs.length >= 1);
+    assert.equal(tokenReqs[0].body.account, 'alice_pc');
+    assert.equal(tokenReqs[0].body.token, jwt);
+    assert.equal(tokenReqs[0].body.status, 'ACTIVE');
+
+    // 2. Start engine
+    const startRes = await fetch(`${baseUrl}/start`, { method: 'POST', body: '{}' });
+    assert.equal(startRes.status, 200);
+    const startData = await startRes.json();
+    assert.equal(startData.status.isPaused, false);
+
+    // 3. Filter update
+    const filterRes = await fetch(`${baseUrl}/filter`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ minAmount: 25000, maxAmount: 75000, minutePaceCooldownEnabled: false })
+    });
+    assert.equal(filterRes.status, 200);
+    const filterData = await filterRes.json();
+    assert.equal(filterData.status.minAmount, 25000);
+    assert.equal(filterData.status.maxAmount, 75000);
+    assert.equal(filterData.status.minutePaceCooldownEnabled, false);
+    assert.equal(engine.isAmountInFilter(50000), true);
+    assert.equal(engine.isAmountInFilter(15000), false);
+
+    // 4. Stop & Logout
+    const stopRes = await fetch(`${baseUrl}/stop`, { method: 'POST', body: '{}' });
+    assert.equal(stopRes.status, 200);
+    const logoutRes = await fetch(`${baseUrl}/logout`, { method: 'POST', body: '{}' });
+    assert.equal(logoutRes.status, 200);
+    const logoutData = await logoutRes.json();
+    assert.equal(logoutData.status.authenticated, false);
+    assert.equal(logoutData.status.isPaused, true);
+
+    // Confirm Render received ONLY the single token relay + silent /ping keepalive (never start/stop/payouts)
+    assert.equal(renderRequests.filter((r) => r.url !== '/ping').length, 1);
+    assert.equal(engine.maxProcessingCap, 3);
+    assert.equal(engine.maxDebounceAttempts, 1);
+    assert.equal(typeof engine.pollNewPayoutsOnce, 'undefined');
+  } finally {
+    await engine.stopServer();
+    await new Promise((resolve) => mockRender.close(resolve));
+  }
+});
+
+test('SingularityEngine falls back to legacy /admin/users/vault/save when old Render catches /token', async () => {
+  const seenUrls = [];
+  const mockLegacyRender = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      seenUrls.push({ url: req.url, body: body ? JSON.parse(body) : null });
+      if (req.url === '/token') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ status: 'OK', engine: 'HFT-Sniper-Hybrid-v2' }));
+      }
+      if (req.url === '/admin/users/vault/save') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, dispatchResult: { dispatched: true } }));
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLegacyRender.listen(0, '127.0.0.1', resolve));
+  const port = mockLegacyRender.address().port;
+  const engine = new SingularityEngine({
+    port: 0,
+    renderUrl: `http://127.0.0.1:${port}`,
+    renderEndpoint: '/token'
+  });
+  engine.initHttp2Pool = () => {};
+  engine.initWebSocket = () => {};
+
+  try {
+    const jwt = makeFakeJwt('legacy_user');
+    await engine.activateSession(jwt);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(seenUrls.length, 2);
+    assert.equal(seenUrls[0].url, '/token');
+    assert.equal(seenUrls[1].url, '/admin/users/vault/save');
+    assert.equal(seenUrls[1].body.username, 'legacy_user');
+    assert.equal(seenUrls[1].body.sendActiveNotification, true);
+  } finally {
+    engine.logout();
+    await new Promise((resolve) => mockLegacyRender.close(resolve));
+  }
+});
+
+test('Singularity OTA updater downloads, verifies SHA-256, and stages newer app bundle', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'singularity-ota-'));
+  const bundledAppDir = path.join(tempRoot, 'bundled');
+  const userDataDir = path.join(tempRoot, 'userdata');
+  fs.mkdirSync(path.join(bundledAppDir, 'dist'), { recursive: true });
+  fs.mkdirSync(path.join(bundledAppDir, 'engine'), { recursive: true });
+  fs.writeFileSync(path.join(bundledAppDir, 'package.json'), JSON.stringify({ name: 'singularity-pc', version: '1.0.0' }));
+  fs.writeFileSync(path.join(bundledAppDir, 'config.js'), 'export const RENDER_TOKEN_RELAY_URL = "";\n');
+  fs.writeFileSync(path.join(bundledAppDir, 'dist', 'index.html'), '<html>v1</html>');
+  fs.writeFileSync(path.join(bundledAppDir, 'engine', 'singularity-engine.mjs'), '// v1');
+
+  const files = {
+    'dist/index.html': Buffer.from('<html>v1.0.1</html>').toString('base64'),
+    'engine/singularity-engine.mjs': Buffer.from('// v1.0.1').toString('base64')
+  };
+  const sha = computeBundleSha256(files);
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/singularity/manifest') {
+      return res.end(JSON.stringify({
+        ok: true,
+        appVersion: '1.0.1',
+        exeVersion: '1.0.0',
+        bundleSha256: sha,
+        bundlePath: '/singularity/bundle'
+      }));
+    }
+    if (req.url === '/singularity/bundle') {
+      return res.end(JSON.stringify({ ok: true, appVersion: '1.0.1', sha256: sha, files }));
+    }
+    res.end('{}');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  try {
+    const result = await checkAndApplyUpdates({
+      renderUrl: `http://127.0.0.1:${port}`,
+      bundledAppDir,
+      userDataDir,
+      executablePath: path.join(tempRoot, 'Singularity.exe'),
+      isSmokeTest: false
+    });
+
+    assert.equal(result.updatedApp, true);
+    assert.equal(result.appVersion, '1.0.1');
+    assert.equal(result.isLiveOverlay, true);
+    assert.equal(fs.readFileSync(path.join(result.appDir, 'dist', 'index.html'), 'utf8'), '<html>v1.0.1</html>');
+    assert.ok(fs.existsSync(path.join(result.appDir, 'config.js')));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

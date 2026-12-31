@@ -1,0 +1,61 @@
+{
+  "name": "singularity-pc",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Singularity PC — Clean White-Themed Local Trading Terminal",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --port 5183",
+    "engine": "node engine/singularity-engine.mjs",
+    "desktop": "electron .",
+    "pack:exe": "npm run build && electron-builder --win portable",
+    "test": "node --test test/engine.test.mjs"
+  },
+  "build": {
+    "appId": "com.singularity.pc",
+    "productName": "Singularity",
+    "compression": "store",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "engine/**/*",
+      "electron/**/*",
+      "assets/**/*",
+      "config.js",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Singularity.exe"
+    }
+  },
+  "dependencies": {
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.1.1",
+    "electron": "^44.3.0",
+    "electron-builder": "^26.18.0",
+    "vite": "^8.3.0"
+  }
+}
