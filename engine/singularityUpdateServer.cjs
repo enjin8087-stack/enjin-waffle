@@ -30,6 +30,9 @@ function buildSingularityBundle(singularityDir) {
   const exeVersion = String(process.env.SINGULARITY_EXE_VERSION || pkg.version || '1.0.0').trim();
   const exeUrl = String(process.env.SINGULARITY_EXE_URL || '').trim();
   const exeSha256 = String(process.env.SINGULARITY_EXE_SHA256 || '').trim();
+  const androidVersionCode = Number(process.env.SINGULARITY_ANDROID_VERSION_CODE || 1);
+  const androidVersionName = String(process.env.SINGULARITY_ANDROID_VERSION_NAME || '1.0.0').trim();
+  const androidApkUrl = String(process.env.SINGULARITY_ANDROID_APK_URL || '').trim();
 
   const files = {};
   collectFilesRecursive(singularityDir, 'dist', files);
@@ -46,6 +49,9 @@ function buildSingularityBundle(singularityDir) {
       exeVersion,
       exeUrl: exeUrl || null,
       exeSha256: exeSha256 || null,
+      androidVersionCode,
+      androidVersionName,
+      androidApkUrl: androidApkUrl || null,
       bundleSha256,
       bundlePath: '/singularity/bundle',
       fileCount: Object.keys(files).length

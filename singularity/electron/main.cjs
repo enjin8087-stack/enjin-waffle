@@ -154,6 +154,14 @@ async function createMainWindow() {
     return;
   }
 
+  if (updateState.updatedApp && !IS_SMOKE_TEST) {
+    await setSplashStatus(`Updated to v${updateState.appVersion}. Restarting...`);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    app.relaunch();
+    app.exit(0);
+    return;
+  }
+
   await setSplashStatus(`Starting Singularity v${updateState.appVersion}...`);
   engine = await startEmbeddedEngine(updateState.appDir, runtimeCfg);
   const engineUrl = `http://127.0.0.1:${engine.port}`;

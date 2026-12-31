@@ -34,3 +34,9 @@ services:
         sync: false
       - key: SINGULARITY_EXE_SHA256
         sync: false
+      - key: SINGULARITY_ANDROID_VERSION_CODE
+        sync: false
+      - key: SINGULARITY_ANDROID_VERSION_NAME
+        sync: false
+      - key: SINGULARITY_ANDROID_APK_URL
+        sync: false

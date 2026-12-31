@@ -1,0 +1,888 @@
+package com.singularity.mobile
+
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.io.IOException
+import java.time.Instant
+import java.util.Collections
+import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.random.Random
+
+data class SingularityStatusSnapshot(
+    val authenticated: Boolean = false,
+    val username: String? = null,
+    val isPaused: Boolean = true,
+    val wsConnected: Boolean = false,
+    val minAmount: Long = SingularityConfig.DEFAULT_MIN_AMOUNT,
+    val maxAmount: Long = SingularityConfig.DEFAULT_MAX_AMOUNT,
+    val minutePaceCooldownEnabled: Boolean = true,
+    val minutePaceActive: Boolean = false,
+    val minutePaceRemainingSec: Int = 0,
+    val claimsToday: Int = 0,
+    val sessionWinsCount: Int = 0,
+    val maxSessionWins: Int = SingularityConfig.MAX_SESSION_WINS,
+    val totalFiatClaimed: Double = 0.0,
+    val activeProcessingCount: Int = 0,
+    val maxProcessingCap: Int = SingularityConfig.MAX_PROCESSING_CAP
+)
+
+data class LoginResult(
+    val ok: Boolean,
+    val error: String? = null,
+    val snapshot: SingularityStatusSnapshot? = null
+)
+
+enum class SliderHealth {
+    IDLE,
+    CONNECTING,
+    HEALTHY,
+    WAIT,
+    FATAL
+}
+
+data class AndroidUpdateResult(
+    val updateAvailable: Boolean,
+    val versionName: String? = null,
+    val apkFile: java.io.File? = null
+)
+
+class SingularityEngine(
+    private val targetOrigin: String = SingularityConfig.TARGET_ORIGIN,
+    private val renderUrl: String = SingularityConfig.RENDER_TOKEN_RELAY_URL,
+    private val renderEndpoint: String = SingularityConfig.RENDER_TOKEN_ENDPOINT,
+    private val renderKey: String = SingularityConfig.RENDER_RELAY_KEY
+) {
+    interface Listener {
+        fun onSnapshot(snapshot: SingularityStatusSnapshot)
+        fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long)
+        fun onAuthExpired(message: String)
+        fun onEngineNotice(health: SliderHealth, message: String)
+    }
+
+    private data class BufferedOrder(val id: String, val fiatAmount: Double, val timestampMs: Long)
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val emptyJsonBody = "{}".toRequestBody(jsonMediaType)
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    private val wsHttpClient: OkHttpClient = httpClient.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    private val executor: ScheduledExecutorService = Executors.newScheduledThreadPool(3)
+
+    @Volatile var listener: Listener? = null
+
+    @Volatile private var token: String? = null
+    @Volatile private var cookies: String? = null
+    @Volatile private var username: String? = null
+    @Volatile private var password: String? = null
+    @Volatile private var totpCode: String? = null
+    @Volatile private var tokenExpiryMs: Long = 0L
+
+    private val isPaused = AtomicBoolean(true)
+    private val engineEpoch = AtomicInteger(1)
+
+    @Volatile private var minAmount = SingularityConfig.DEFAULT_MIN_AMOUNT
+    @Volatile private var maxAmount = SingularityConfig.DEFAULT_MAX_AMOUNT
+    @Volatile private var minutePaceCooldownEnabled = true
+    private val minutePaceUntilMs = AtomicLong(0L)
+    private val simultaneousCooldownUntilMs = AtomicLong(0L)
+    private val lastClaimDispatchMs = AtomicLong(0L)
+
+    private val claimsToday = AtomicInteger(0)
+    private val sessionWinsCount = AtomicInteger(0)
+    private val activeProcessingCount = AtomicInteger(0)
+    private val consecutiveErrors = AtomicInteger(0)
+    @Volatile private var totalFiatClaimed = 0.0
+
+    private val inFlight = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val claimedIds = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val seenPayoutIds = Collections.synchronizedSet(LinkedHashSet<String>())
+    private val failedIds = ConcurrentHashMap<String, Long>()
+    private val recentOrders = Collections.synchronizedMap(LinkedHashMap<String, BufferedOrder>())
+    private val quarantinedInFlight = ConcurrentHashMap<String, Int>()
+    private val debounceAttempts = ConcurrentHashMap<String, Int>()
+    private val reprobeTimers = ConcurrentHashMap<String, ScheduledFuture<*>>()
+
+    @Volatile private var wsA: WebSocket? = null
+    @Volatile private var wsB: WebSocket? = null
+    private val wsAConnected = AtomicBoolean(false)
+    private val wsBConnected = AtomicBoolean(false)
+    private val wsAFailures = AtomicInteger(0)
+    private val wsBFailures = AtomicInteger(0)
+    private val isReauthenticatingWs = AtomicBoolean(false)
+    private val wsLastMessageMs = AtomicLong(System.currentTimeMillis())
+
+    @Volatile private var wsReconnectTaskA: ScheduledFuture<*>? = null
+    @Volatile private var wsReconnectTaskB: ScheduledFuture<*>? = null
+    @Volatile private var wsLaunchBTask: ScheduledFuture<*>? = null
+    @Volatile private var wsHealthTask: ScheduledFuture<*>? = null
+    @Volatile private var renewalTask: ScheduledFuture<*>? = null
+    @Volatile private var keepaliveTask: ScheduledFuture<*>? = null
+    @Volatile private var pacerTickTask: ScheduledFuture<*>? = null
+
+    @Volatile private var lastRelaySig: String? = null
+    @Volatile private var lastRelayAtMs: Long = 0L
+
+    init {
+        startRenderKeepalive()
+        pacerTickTask = executor.scheduleAtFixedRate({
+            val paceUntil = minutePaceUntilMs.get()
+            if (paceUntil > 0L) {
+                if (System.currentTimeMillis() >= paceUntil) {
+                    minutePaceUntilMs.set(0L)
+                }
+                notifySnapshot()
+            }
+        }, 1, 1, TimeUnit.SECONDS)
+    }
+
+    fun getStatusSnapshot(): SingularityStatusSnapshot {
+        val now = System.currentTimeMillis()
+        val paceLeftMs = (minutePaceUntilMs.get() - now).coerceAtLeast(0L)
+        val paceSec = if (paceLeftMs > 0L) ((paceLeftMs + 999L) / 1000L).toInt() else 0
+        return SingularityStatusSnapshot(
+            authenticated = !token.isNullOrBlank(),
+            username = if (!token.isNullOrBlank()) (username ?: "Trader") else null,
+            isPaused = isPaused.get(),
+            wsConnected = wsAConnected.get() || wsBConnected.get(),
+            minAmount = minAmount,
+            maxAmount = maxAmount,
+            minutePaceCooldownEnabled = minutePaceCooldownEnabled,
+            minutePaceActive = paceSec > 0,
+            minutePaceRemainingSec = paceSec,
+            claimsToday = claimsToday.get(),
+            sessionWinsCount = sessionWinsCount.get(),
+            maxSessionWins = SingularityConfig.MAX_SESSION_WINS,
+            totalFiatClaimed = totalFiatClaimed,
+            activeProcessingCount = activeProcessingCount.get(),
+            maxProcessingCap = SingularityConfig.MAX_PROCESSING_CAP
+        )
+    }
+
+    private fun notifySnapshot() {
+        listener?.onSnapshot(getStatusSnapshot())
+    }
+
+    fun loginWithCredentials(user: String, pass: String, code: String?): LoginResult {
+        val cleanUser = user.trim()
+        if (cleanUser.isEmpty() || pass.isEmpty()) {
+            return LoginResult(false, "Username and password are required.")
+        }
+
+        val payload = JSONObject().apply {
+            put("username", cleanUser)
+            put("password", pass)
+            val c = code?.trim().orEmpty()
+            if (c.isNotEmpty()) {
+                put("code", c)
+                put("totp", c)
+                put("totpCode", c)
+                put("twoFactorCode", c)
+                put("two_factor_code", c)
+                put("otp", c)
+            }
+        }
+
+        val req = Request.Builder()
+            .url("$targetOrigin/api/login")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Origin", targetOrigin)
+            .header("Referer", "$targetOrigin/login")
+            .header("User-Agent", SingularityConfig.BROWSER_UA)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .build()
+
+        return try {
+            httpClient.newCall(req).execute().use { res ->
+                val bodyText = res.body?.string().orEmpty()
+                val parsed = try { JSONObject(bodyText) } catch (_: Exception) { null }
+                if (!res.isSuccessful || SingularityProtocol.detect2FaChallenge(parsed ?: bodyText)) {
+                    if (SingularityProtocol.detect2FaChallenge(parsed ?: bodyText)) {
+                        val msg = if (!code.isNullOrBlank()) {
+                            "Two-factor code incorrect or expired."
+                        } else {
+                            "Two-factor authentication (2FA) required. Enter your 6-digit code."
+                        }
+                        return LoginResult(false, msg)
+                    }
+                    val err = parsed?.optString("message", "")?.ifEmpty {
+                        parsed.optString("error", "")
+                    }?.ifEmpty { "Login failed (HTTP ${res.code})" } ?: "Login failed (HTTP ${res.code})"
+                    return LoginResult(false, err)
+                }
+
+                val hdrMap = res.headers.toMultimap()
+                val acquiredToken = SingularityProtocol.extractTokenFromResponse(bodyText, hdrMap)
+                    ?: return LoginResult(false, "Login succeeded but no token was returned.")
+
+                val setCookies = res.headers.values("Set-Cookie")
+                val cookieStr = if (setCookies.isNotEmpty()) setCookies.joinToString("; ") else null
+
+                username = cleanUser
+                password = pass
+                totpCode = code?.trim()?.ifEmpty { null }
+                activateSession(acquiredToken, cookieStr)
+            }
+        } catch (err: Exception) {
+            LoginResult(false, "Network error: ${err.message ?: "Unable to connect"}")
+        }
+    }
+
+    private fun activateSession(rawToken: String, rawCookies: String?): LoginResult {
+        val cleanToken = rawToken.trim().replace(Regex("^Bearer\\s+", RegexOption.IGNORE_CASE), "")
+        if (!cleanToken.contains('.')) {
+            return LoginResult(false, "Invalid JWT token format.")
+        }
+        val jwtPayload = SingularityProtocol.decodeJwtPayload(cleanToken)
+        if (username.isNullOrBlank()) {
+            val sub = jwtPayload?.optString("sub", "").orEmpty()
+            if (sub.isNotEmpty()) username = sub
+        }
+
+        token = cleanToken
+        cookies = rawCookies
+        tokenExpiryMs = SingularityProtocol.extractTokenExpiryMs(cleanToken)
+        isPaused.set(true)
+        claimsToday.set(0)
+        sessionWinsCount.set(0)
+        totalFiatClaimed = 0.0
+        activeProcessingCount.set(0)
+        consecutiveErrors.set(0)
+        minutePaceUntilMs.set(0L)
+
+        relayTokenToRenderAsync()
+        scheduleTokenRenewal()
+        initWebSockets()
+        val snap = getStatusSnapshot()
+        notifySnapshot()
+        return LoginResult(true, snapshot = snap)
+    }
+
+    fun startEngine(): SingularityStatusSnapshot {
+        if (token.isNullOrBlank()) {
+            listener?.onEngineNotice(SliderHealth.FATAL, "Session missing. Please sign in again.")
+            return getStatusSnapshot()
+        }
+        isPaused.set(false)
+        engineEpoch.incrementAndGet()
+        consecutiveErrors.set(0)
+        sessionWinsCount.set(0)
+        val wsUp = wsAConnected.get() || wsBConnected.get()
+        listener?.onEngineNotice(
+            if (wsUp) SliderHealth.HEALTHY else SliderHealth.CONNECTING,
+            if (wsUp) "Active" else "Connecting..."
+        )
+        notifySnapshot()
+        evaluateBufferedOrders()
+        return getStatusSnapshot()
+    }
+
+    fun stopEngine(): SingularityStatusSnapshot {
+        isPaused.set(true)
+        for ((_, future) in reprobeTimers) {
+            future.cancel(false)
+        }
+        reprobeTimers.clear()
+        debounceAttempts.clear()
+
+        val ep = engineEpoch.get()
+        for (id in inFlight) {
+            quarantinedInFlight[id] = ep
+        }
+        inFlight.clear()
+        recentOrders.clear()
+
+        listener?.onEngineNotice(SliderHealth.IDLE, "Standby")
+        notifySnapshot()
+        return getStatusSnapshot()
+    }
+
+    fun resetWins(): SingularityStatusSnapshot {
+        claimsToday.set(0)
+        sessionWinsCount.set(0)
+        totalFiatClaimed = 0.0
+        notifySnapshot()
+        return getStatusSnapshot()
+    }
+
+    fun updateFilter(
+        rawMin: String? = null,
+        rawMax: String? = null,
+        paceEnabled: Boolean? = null
+    ): SingularityStatusSnapshot {
+        if (rawMin != null || rawMax != null) {
+            val (mn, mx) = SingularityProtocol.normalizeFilterBounds(
+                rawMin,
+                rawMax,
+                minAmount,
+                maxAmount
+            )
+            minAmount = mn
+            maxAmount = mx
+        }
+        if (paceEnabled != null) {
+            minutePaceCooldownEnabled = paceEnabled
+        }
+        notifySnapshot()
+        if (!isPaused.get() && !token.isNullOrBlank()) {
+            evaluateBufferedOrders()
+        }
+        return getStatusSnapshot()
+    }
+
+    fun logout(): SingularityStatusSnapshot {
+        stopEngine()
+        renewalTask?.cancel(false)
+        renewalTask = null
+        closeWebSockets()
+
+        token = null
+        cookies = null
+        username = null
+        password = null
+        totpCode = null
+        tokenExpiryMs = 0L
+
+        claimsToday.set(0)
+        sessionWinsCount.set(0)
+        totalFiatClaimed = 0.0
+        activeProcessingCount.set(0)
+        consecutiveErrors.set(0)
+        minutePaceUntilMs.set(0L)
+        simultaneousCooldownUntilMs.set(0L)
+        claimedIds.clear()
+        seenPayoutIds.clear()
+        failedIds.clear()
+        recentOrders.clear()
+        quarantinedInFlight.clear()
+
+        notifySnapshot()
+        return getStatusSnapshot()
+    }
+
+    fun shutdown() {
+        logout()
+        keepaliveTask?.cancel(false)
+        pacerTickTask?.cancel(false)
+        executor.shutdownNow()
+    }
+
+    fun checkForAndroidUpdate(
+        currentVersionCode: Long,
+        cacheDir: java.io.File,
+        onStatus: (String) -> Unit
+    ): AndroidUpdateResult {
+        val relayUrl = SingularityProtocol.buildRelayUrl(renderUrl, renderEndpoint)
+            ?: return AndroidUpdateResult(false)
+        val origin = try {
+            val u = java.net.URI(relayUrl)
+            "${u.scheme}://${u.authority}"
+        } catch (_: Exception) {
+            return AndroidUpdateResult(false)
+        }
+
+        return try {
+            onStatus("Checking for updates...")
+            val manifestClient = httpClient.newBuilder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder().url("$origin/singularity/manifest").get().build()
+            manifestClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return AndroidUpdateResult(false)
+                val body = res.body?.string().orEmpty()
+                val json = JSONObject(body)
+                if (!json.optBoolean("ok", false)) return AndroidUpdateResult(false)
+
+                val remoteCode = json.optLong("androidVersionCode", 1L)
+                val remoteName = json.optString("androidVersionName", "1.0.0")
+                val apkUrl = json.optString("androidApkUrl", "").trim()
+                if (remoteCode <= currentVersionCode || !apkUrl.startsWith("https://", ignoreCase = true)) {
+                    return AndroidUpdateResult(false)
+                }
+
+                onStatus("Downloading Singularity v$remoteName...")
+                val dlClient = httpClient.newBuilder()
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(60, TimeUnit.SECONDS)
+                    .build()
+                val apkReq = Request.Builder().url(apkUrl).get().build()
+                dlClient.newCall(apkReq).execute().use { apkRes ->
+                    if (!apkRes.isSuccessful) return AndroidUpdateResult(false)
+                    val bytes = apkRes.body?.bytes() ?: return AndroidUpdateResult(false)
+                    val updatesDir = java.io.File(cacheDir, "updates").apply { mkdirs() }
+                    val outFile = java.io.File(updatesDir, "singularity-update.apk")
+                    outFile.writeBytes(bytes)
+                    AndroidUpdateResult(true, remoteName, outFile)
+                }
+            }
+        } catch (_: Exception) {
+            AndroidUpdateResult(false)
+        }
+    }
+
+    private fun startRenderKeepalive() {
+        keepaliveTask?.cancel(false)
+        val relayUrl = SingularityProtocol.buildRelayUrl(renderUrl, renderEndpoint) ?: return
+        val origin = try {
+            val u = java.net.URI(relayUrl)
+            "${u.scheme}://${u.authority}"
+        } catch (_: Exception) {
+            return
+        }
+        keepaliveTask = executor.scheduleAtFixedRate({
+            try {
+                val req = Request.Builder().url("$origin/ping").get().build()
+                httpClient.newCall(req).execute().close()
+            } catch (_: Exception) {}
+        }, 0, SingularityConfig.RENDER_KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun relayTokenToRenderAsync() {
+        val tok = token ?: return
+        val relayUrl = SingularityProtocol.buildRelayUrl(renderUrl, renderEndpoint) ?: return
+        val account = username ?: SingularityProtocol.decodeJwtPayload(tok)?.optString("sub", "")?.ifEmpty { "Trader" } ?: "Trader"
+        val sig = "$account:$tok"
+        val now = System.currentTimeMillis()
+        if (sig == lastRelaySig && now - lastRelayAtMs < 5000L) return
+        lastRelaySig = sig
+        lastRelayAtMs = now
+
+        val bodyJson = JSONObject().apply {
+            put("account", account)
+            put("username", account)
+            put("token", tok)
+            cookies?.let { put("cookies", it) }
+            put("exp", tokenExpiryMs)
+            put("expiresAt", Instant.ofEpochMilli(tokenExpiryMs).toString())
+            put("status", "ACTIVE")
+            put("source", "singularity-android")
+            put("timestamp", Instant.ofEpochMilli(now).toString())
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(relayUrl)
+            .post(bodyJson.toString().toRequestBody(jsonMediaType))
+        if (renderKey.isNotEmpty()) {
+            reqBuilder.header("x-key", renderKey)
+        }
+
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) { response.close() }
+        })
+    }
+
+    private fun scheduleTokenRenewal() {
+        renewalTask?.cancel(false)
+        if (username.isNullOrBlank() || password.isNullOrBlank()) return
+        val msLeft = tokenExpiryMs - System.currentTimeMillis()
+        val delayMs = (msLeft - 15 * 60 * 1000L).coerceAtLeast(10_000L)
+        renewalTask = executor.schedule({
+            renewTokenOverlapping()
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun renewTokenOverlapping() {
+        val u = username ?: return
+        val p = password ?: return
+        val res = loginWithCredentials(u, p, totpCode)
+        if (!res.ok) {
+            listener?.onAuthExpired(res.error ?: "Session expired. Please sign in again.")
+        }
+    }
+
+    private fun initWebSockets() {
+        closeWebSockets()
+        if (token.isNullOrBlank()) return
+        connectSocketSlot("A")
+        wsLaunchBTask = executor.schedule({ connectSocketSlot("B") }, 800, TimeUnit.MILLISECONDS)
+        wsHealthTask = executor.scheduleAtFixedRate({
+            if (token.isNullOrBlank()) return@scheduleAtFixedRate
+            if (System.currentTimeMillis() - wsLastMessageMs.get() > 120_000L) {
+                initWebSockets()
+            }
+        }, 30, 30, TimeUnit.SECONDS)
+    }
+
+    private fun connectSocketSlot(slot: String) {
+        val currentToken = token ?: return
+        val isA = slot == "A"
+        if (isA) wsA?.cancel() else wsB?.cancel()
+
+        val wsSchemeOrigin = targetOrigin.replaceFirst(Regex("^http"), "ws")
+        val encodedToken = java.net.URLEncoder.encode(currentToken, "UTF-8")
+        val wsUrl = "$wsSchemeOrigin/sock/topic/notification?authorization=$encodedToken"
+
+        val reqBuilder = Request.Builder()
+            .url(wsUrl)
+            .header("Origin", targetOrigin)
+            .header("User-Agent", SingularityConfig.BROWSER_UA)
+            .header("Accept-Language", "en-US,en;q=0.9")
+        cookies?.let { reqBuilder.header("Cookie", it) }
+
+        lateinit var sockRef: WebSocket
+        sockRef = wsHttpClient.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                response.close()
+                if ((if (isA) wsA else wsB) !== sockRef) return
+                if (isA) {
+                    wsAConnected.set(true)
+                    wsAFailures.set(0)
+                } else {
+                    wsBConnected.set(true)
+                    wsBFailures.set(0)
+                }
+                wsLastMessageMs.set(System.currentTimeMillis())
+                if (!isPaused.get()) {
+                    listener?.onEngineNotice(SliderHealth.HEALTHY, "Active")
+                }
+                notifySnapshot()
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if ((if (isA) wsA else wsB) !== sockRef) return
+                handleWsRaw(text, webSocket)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                response?.close()
+                if ((if (isA) wsA else wsB) !== sockRef) return
+                if (isA) {
+                    wsAConnected.set(false)
+                    wsAFailures.incrementAndGet()
+                } else {
+                    wsBConnected.set(false)
+                    wsBFailures.incrementAndGet()
+                }
+                if (!isPaused.get() && !wsAConnected.get() && !wsBConnected.get()) {
+                    listener?.onEngineNotice(SliderHealth.WAIT, "Wait — reconnecting push stream")
+                }
+                notifySnapshot()
+                scheduleSocketReconnect(slot)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if ((if (isA) wsA else wsB) !== sockRef) return
+                if (isA) wsAConnected.set(false) else wsBConnected.set(false)
+                notifySnapshot()
+                scheduleSocketReconnect(slot)
+            }
+        })
+
+        if (isA) wsA = sockRef else wsB = sockRef
+    }
+
+    private fun scheduleSocketReconnect(slot: String) {
+        if (token.isNullOrBlank()) return
+        val isA = slot == "A"
+        val failures = if (isA) wsAFailures.get() else wsBFailures.get()
+        if (isA && failures >= 2 && !username.isNullOrBlank() && !password.isNullOrBlank() &&
+            isReauthenticatingWs.compareAndSet(false, true)
+        ) {
+            executor.execute {
+                try {
+                    renewTokenOverlapping()
+                } finally {
+                    wsAFailures.set(0)
+                    isReauthenticatingWs.set(false)
+                }
+            }
+            return
+        }
+
+        val delayMs = if (failures > 0) {
+            min(20_000L, (1000.0 * 2.0.pow(min(4, failures).toDouble())).toLong())
+        } else {
+            if (isA) 1000L else 1500L
+        }
+
+        val task = executor.schedule({ connectSocketSlot(slot) }, delayMs, TimeUnit.MILLISECONDS)
+        if (isA) {
+            wsReconnectTaskA?.cancel(false)
+            wsReconnectTaskA = task
+        } else {
+            wsReconnectTaskB?.cancel(false)
+            wsReconnectTaskB = task
+        }
+    }
+
+    private fun closeWebSockets() {
+        wsReconnectTaskA?.cancel(false)
+        wsReconnectTaskB?.cancel(false)
+        wsLaunchBTask?.cancel(false)
+        wsHealthTask?.cancel(false)
+        wsA?.cancel()
+        wsB?.cancel()
+        wsA = null
+        wsB = null
+        wsAConnected.set(false)
+        wsBConnected.set(false)
+    }
+
+    private fun handleWsRaw(raw: String, socket: WebSocket) {
+        wsLastMessageMs.set(System.currentTimeMillis())
+        when (val evt = SingularityProtocol.parseWebSocketMessage(raw)) {
+            WsEvent.Ping -> try { socket.send("pong") } catch (_: Exception) {}
+            WsEvent.Pong, WsEvent.Ignore -> Unit
+            is WsEvent.OrderTaken -> {
+                reprobeTimers.remove(evt.id)?.cancel(false)
+                debounceAttempts.remove(evt.id)
+                failedIds[evt.id] = System.currentTimeMillis() + 60_000L
+                recentOrders.remove(evt.id)
+                pivotToNextOrder(evt.id)
+            }
+            WsEvent.OrderSettled -> {
+                activeProcessingCount.updateAndGet { c -> if (c > 0) c - 1 else 0 }
+                notifySnapshot()
+            }
+            is WsEvent.OrderNew -> {
+                if (inFlight.contains(evt.id) || claimedIds.contains(evt.id) || quarantinedInFlight.containsKey(evt.id)) {
+                    return
+                }
+                synchronized(seenPayoutIds) {
+                    if (!seenPayoutIds.add(evt.id)) return
+                    if (seenPayoutIds.size > 500) {
+                        val it = seenPayoutIds.iterator()
+                        if (it.hasNext()) {
+                            it.next()
+                            it.remove()
+                        }
+                    }
+                }
+                synchronized(recentOrders) {
+                    recentOrders[evt.id] = BufferedOrder(evt.id, evt.fiatAmount, System.currentTimeMillis())
+                    if (recentOrders.size > 25) {
+                        val it = recentOrders.keys.iterator()
+                        if (it.hasNext()) {
+                            it.next()
+                            it.remove()
+                        }
+                    }
+                }
+
+                if (isPaused.get() || !isAmountInFilter(evt.fiatAmount)) return
+                if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return
+                if (minutePaceCooldownEnabled && System.currentTimeMillis() < minutePaceUntilMs.get()) return
+
+                dispatchClaim(evt.id, evt.fiatAmount, engineEpoch.get())
+            }
+        }
+    }
+
+    private fun isAmountInFilter(fiatAmount: Double): Boolean {
+        if (fiatAmount.isNaN() || fiatAmount <= 0.0) return false
+        if (minAmount > 0L && fiatAmount < minAmount.toDouble()) return false
+        if (maxAmount > 0L && fiatAmount > maxAmount.toDouble()) return false
+        return true
+    }
+
+    private fun evaluateBufferedOrders() {
+        if (isPaused.get() || token.isNullOrBlank()) return
+        if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return
+        if (minutePaceCooldownEnabled && System.currentTimeMillis() < minutePaceUntilMs.get()) return
+
+        val snapshotList = synchronized(recentOrders) { recentOrders.values.toList().reversed() }
+        val now = System.currentTimeMillis()
+        val ep = engineEpoch.get()
+
+        for (ord in snapshotList) {
+            if (now - ord.timestampMs > 12_000L) {
+                recentOrders.remove(ord.id)
+                continue
+            }
+            if (claimedIds.contains(ord.id) || inFlight.contains(ord.id) || quarantinedInFlight.containsKey(ord.id)) continue
+            val failExp = failedIds[ord.id]
+            if (failExp != null && now < failExp) continue
+            if (!isAmountInFilter(ord.fiatAmount)) continue
+            dispatchClaim(ord.id, ord.fiatAmount, ep)
+            break
+        }
+    }
+
+    private fun pivotToNextOrder(contestedId: String) {
+        if (isPaused.get() || inFlight.isNotEmpty()) return
+        val snapshotList = synchronized(recentOrders) { recentOrders.values.toList() }
+        val now = System.currentTimeMillis()
+        val ep = engineEpoch.get()
+
+        for (ord in snapshotList) {
+            if (now - ord.timestampMs > 12_000L) {
+                recentOrders.remove(ord.id)
+                continue
+            }
+            if (ord.id == contestedId || claimedIds.contains(ord.id) || inFlight.contains(ord.id) || failedIds.containsKey(ord.id)) {
+                continue
+            }
+            if (isAmountInFilter(ord.fiatAmount)) {
+                dispatchClaim(ord.id, ord.fiatAmount, ep)
+                break
+            }
+        }
+    }
+
+    private fun dispatchClaim(orderId: String, fiatAmount: Double, capturedEpoch: Int) {
+        val tok = token ?: return
+        if (isPaused.get() || capturedEpoch != engineEpoch.get()) return
+        val now = System.currentTimeMillis()
+        if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return
+        if (now < simultaneousCooldownUntilMs.get()) return
+        if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return
+        if (sessionWinsCount.get() >= SingularityConfig.MAX_SESSION_WINS) {
+            stopEngine()
+            return
+        }
+        if (orderId.length < 8 || claimedIds.contains(orderId)) return
+        if (inFlight.size >= 3 && !inFlight.contains(orderId)) return
+
+        val prevDispatch = lastClaimDispatchMs.get()
+        if (now - prevDispatch < 100L || !lastClaimDispatchMs.compareAndSet(prevDispatch, now)) return
+
+        val failExp = failedIds[orderId]
+        if (failExp != null && now < failExp) return
+        if (!inFlight.add(orderId)) return
+
+        val t0 = System.nanoTime()
+        val reqBuilder = Request.Builder()
+            .url("$targetOrigin/api/trade-api/trader-cabinet-pwa/payouts/$orderId/accept")
+            .post(emptyJsonBody)
+            .header("Authorization", "Bearer $tok")
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Origin", targetOrigin)
+            .header("Referer", "$targetOrigin/pwa/app/buy")
+            .header("User-Agent", SingularityConfig.BROWSER_UA)
+            .header("Accept-Language", "en-US,en;q=0.9")
+        cookies?.let { reqBuilder.header("Cookie", it) }
+
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                inFlight.remove(orderId)
+                quarantinedInFlight.remove(orderId)
+                consecutiveErrors.incrementAndGet()
+                failedIds[orderId] = System.currentTimeMillis() + 5000L
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val status = response.code
+                val respText = response.body?.string().orEmpty()
+                response.close()
+
+                val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                val wasQuarantined = quarantinedInFlight.remove(orderId) != null
+                inFlight.remove(orderId)
+
+                if (status == 200 || status == 201) {
+                    reprobeTimers.remove(orderId)?.cancel(false)
+                    debounceAttempts.remove(orderId)
+                    claimedIds.add(orderId)
+                    failedIds.remove(orderId)
+                    recentOrders.remove(orderId)
+
+                    claimsToday.incrementAndGet()
+                    val wins = sessionWinsCount.incrementAndGet()
+                    totalFiatClaimed += fiatAmount
+                    consecutiveErrors.set(0)
+                    activeProcessingCount.incrementAndGet()
+
+                    if (minutePaceCooldownEnabled) {
+                        minutePaceUntilMs.set(System.currentTimeMillis() + SingularityConfig.MINUTE_PACE_DURATION_MS)
+                    }
+                    if (wins >= SingularityConfig.MAX_SESSION_WINS) {
+                        stopEngine()
+                    }
+
+                    listener?.onWin(orderId, fiatAmount, latencyMs)
+                    notifySnapshot()
+                    return
+                }
+
+                recentOrders.remove(orderId)
+                if (wasQuarantined || isPaused.get()) return
+
+                val bodyJson = try { JSONObject(respText) } catch (_: Exception) { null }
+                val lower = respText.lowercase()
+                val isAuthErr = status == 401 || status == 403 || lower.contains("unauthorized") || lower.contains("token")
+                val isDebounce = status == 429 && (bodyJson?.optString("error") == "ERROR_DEBOUNCE" || respText.contains("processed"))
+
+                if (isDebounce) {
+                    val attempts = (debounceAttempts[orderId] ?: 0) + 1
+                    debounceAttempts[orderId] = attempts
+                    if (attempts <= SingularityConfig.MAX_DEBOUNCE_ATTEMPTS) {
+                        val delay = (SingularityConfig.REPROBE_DELAY_MS + Random.nextInt(4)).coerceAtLeast(60L)
+                        failedIds[orderId] = System.currentTimeMillis() + delay
+                        val reprobeEpoch = engineEpoch.get()
+                        val fut = executor.schedule({
+                            reprobeTimers.remove(orderId)
+                            if (!isPaused.get() && engineEpoch.get() == reprobeEpoch &&
+                                !claimedIds.contains(orderId) && !inFlight.contains(orderId)
+                            ) {
+                                failedIds.remove(orderId)
+                                dispatchClaim(orderId, fiatAmount, reprobeEpoch)
+                            }
+                        }, delay, TimeUnit.MILLISECONDS)
+                        reprobeTimers[orderId] = fut
+                    } else {
+                        failedIds[orderId] = System.currentTimeMillis() + 30_000L
+                        debounceAttempts.remove(orderId)
+                    }
+                    pivotToNextOrder(orderId)
+                } else if (status == 424 || lower.contains("simultaneous")) {
+                    failedIds[orderId] = System.currentTimeMillis() + 60_000L
+                    simultaneousCooldownUntilMs.set(System.currentTimeMillis() + 15_000L)
+                    listener?.onEngineNotice(SliderHealth.WAIT, "Wait — exchange simultaneous cooldown (15s)")
+                    pivotToNextOrder(orderId)
+                } else if (isAuthErr) {
+                    val errCount = consecutiveErrors.incrementAndGet()
+                    failedIds[orderId] = System.currentTimeMillis() + 20_000L
+                    if (errCount >= 4 || username.isNullOrBlank() || password.isNullOrBlank()) {
+                        stopEngine()
+                        listener?.onEngineNotice(SliderHealth.FATAL, "Session authorization rejected (HTTP $status). Please contact the developer.")
+                    } else {
+                        listener?.onEngineNotice(SliderHealth.WAIT, "Wait — refreshing session safely")
+                        executor.execute { renewTokenOverlapping() }
+                    }
+                } else {
+                    failedIds[orderId] = System.currentTimeMillis() + 30_000L
+                    pivotToNextOrder(orderId)
+                }
+
+                if (consecutiveErrors.get() >= 4 && !isPaused.get()) {
+                    stopEngine()
+                    listener?.onEngineNotice(SliderHealth.FATAL, "Multiple wire errors detected. Stopped safely to protect your account. Please contact the developer.")
+                }
+            }
+        })
+    }
+}

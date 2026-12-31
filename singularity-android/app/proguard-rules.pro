@@ -1,0 +1,1 @@
+# Singularity Android proguard rules
