@@ -41,6 +41,11 @@ class CachedDohDns(
         cache.clear()
     }
 
+    fun preferIpv4(addresses: List<InetAddress>): List<InetAddress> {
+        val ipv4Only = addresses.filterIsInstance<Inet4Address>()
+        return if (ipv4Only.isNotEmpty()) ipv4Only else addresses
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         val key = hostname.trim().lowercase()
         val now = System.currentTimeMillis()
@@ -53,7 +58,7 @@ class CachedDohDns(
             systemDns.lookup(hostname)
         } catch (sysErr: UnknownHostException) {
             val doh = try {
-                (dohResolver ?: ::queryCloudflareDoh)(hostname)
+                (dohResolver ?: ::queryPublicDoh)(hostname)
             } catch (_: Exception) {
                 emptyList()
             }
@@ -61,42 +66,65 @@ class CachedDohDns(
             doh
         }
 
-        val ipv4First = resolved.sortedBy { if (it is Inet4Address) 0 else 1 }
-        if (ipv4First.isNotEmpty()) {
-            cache[key] = CacheEntry(ipv4First, now + ttlMs.coerceAtLeast(5_000L))
+        val ipv4Only = preferIpv4(resolved)
+        if (ipv4Only.isNotEmpty()) {
+            cache[key] = CacheEntry(ipv4Only, now + ttlMs.coerceAtLeast(5_000L))
         }
-        return ipv4First
+        return ipv4Only
     }
 
-    private fun queryCloudflareDoh(hostname: String): List<InetAddress> {
+    fun lookupFreshWithDoh(hostname: String): List<InetAddress> {
+        val key = hostname.trim().lowercase()
+        cache.remove(key)
+        val doh = try {
+            (dohResolver ?: ::queryPublicDoh)(hostname)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val selected = if (doh.isNotEmpty()) preferIpv4(doh) else lookup(hostname)
+        if (selected.isNotEmpty()) {
+            cache[key] = CacheEntry(selected, System.currentTimeMillis() + ttlMs.coerceAtLeast(5_000L))
+        }
+        return selected
+    }
+
+    private fun queryPublicDoh(hostname: String): List<InetAddress> {
         if (hostname == "127.0.0.1" || hostname.equals("localhost", ignoreCase = true)) {
             return emptyList()
         }
         val enc = URLEncoder.encode(hostname, "UTF-8")
-        val conn = (URL("https://1.1.1.1/dns-query?name=$enc&type=A").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 2500
-            readTimeout = 2500
-            setRequestProperty("Accept", "application/dns-json")
-        }
-        return try {
-            if (conn.responseCode != 200) return emptyList()
-            val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-            val json = JSONObject(body)
-            val answers = json.optJSONArray("Answer") ?: return emptyList()
-            val out = ArrayList<InetAddress>()
-            for (i in 0 until answers.length()) {
-                val item = answers.optJSONObject(i) ?: continue
-                if (item.optInt("type", -1) == 1) {
-                    val ip = item.optString("data", "").trim()
-                    if (ip.isNotEmpty()) {
-                        out.add(InetAddress.getByName(ip))
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$enc&type=A",
+            "https://8.8.8.8/resolve?name=$enc&type=A"
+        )
+        for (url in endpoints) {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2500
+                readTimeout = 2500
+                setRequestProperty("Accept", "application/dns-json")
+            }
+            try {
+                if (conn.responseCode != 200) continue
+                val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                val json = JSONObject(body)
+                val answers = json.optJSONArray("Answer") ?: continue
+                val out = ArrayList<InetAddress>()
+                for (i in 0 until answers.length()) {
+                    val item = answers.optJSONObject(i) ?: continue
+                    if (item.optInt("type", -1) == 1) {
+                        val ip = item.optString("data", "").trim()
+                        if (ip.isNotEmpty()) {
+                            out.add(InetAddress.getByName(ip))
+                        }
                     }
                 }
+                if (out.isNotEmpty()) return out
+            } catch (_: Exception) {
+            } finally {
+                conn.disconnect()
             }
-            out
-        } finally {
-            conn.disconnect()
         }
+        return emptyList()
     }
 }

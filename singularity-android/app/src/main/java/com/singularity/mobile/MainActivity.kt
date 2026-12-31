@@ -5,11 +5,13 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputType
 import android.view.View
 import android.view.animation.LinearInterpolator
 import android.widget.Button
@@ -47,7 +49,9 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private lateinit var loginCard: LinearLayout
     private lateinit var etUsername: EditText
     private lateinit var etPassword: EditText
+    private lateinit var tvTogglePassword: TextView
     private lateinit var etTwoFactor: EditText
+    private var passwordVisible = false
     private lateinit var tvLoginError: TextView
     private lateinit var btnSignIn: Button
 
@@ -143,6 +147,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         loginCard = findViewById(R.id.loginCard)
         etUsername = findViewById(R.id.etUsername)
         etPassword = findViewById(R.id.etPassword)
+        tvTogglePassword = findViewById(R.id.tvTogglePassword)
         etTwoFactor = findViewById(R.id.etTwoFactor)
         tvLoginError = findViewById(R.id.tvLoginError)
         btnSignIn = findViewById(R.id.btnSignIn)
@@ -218,6 +223,18 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     }
 
     private fun wireActions() {
+        tvTogglePassword.setOnClickListener {
+            passwordVisible = !passwordVisible
+            etPassword.inputType = if (passwordVisible) {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            } else {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            etPassword.typeface = Typeface.DEFAULT
+            etPassword.setSelection(etPassword.text?.length ?: 0)
+            tvTogglePassword.text = if (passwordVisible) "Hide" else "Show"
+        }
+
         btnSignIn.setOnClickListener {
             val user = etUsername.text.toString().trim()
             val pass = etPassword.text.toString()
@@ -241,6 +258,10 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
                     } else {
                         etPassword.setText("")
                         etTwoFactor.setText("")
+                        passwordVisible = false
+                        etPassword.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        etPassword.typeface = Typeface.DEFAULT
+                        tvTogglePassword.text = "Show"
                         updateBorderSlider(SliderHealth.IDLE)
                         result.snapshot?.let { renderSnapshot(it) }
                     }

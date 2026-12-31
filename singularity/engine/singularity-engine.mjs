@@ -13,6 +13,10 @@ import {
   SINGULARITY_CONFIG
 } from '../config.js';
 
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {}
+
 const DESKTOP_UA_POOL = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
@@ -611,20 +615,30 @@ export class SingularityEngine {
       body.otp = c;
     }
 
+    const doLoginFetch = () => fetch(`${this.targetOrigin}/api/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/plain, */*',
+        Origin: this.targetOrigin,
+        Referer: `${this.targetOrigin}/login`,
+        'User-Agent': this.userAgent,
+        'accept-language': 'en-US,en;q=0.9'
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000)
+    });
+
     try {
-      const res = await fetch(`${this.targetOrigin}/api/login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/plain, */*',
-          Origin: this.targetOrigin,
-          Referer: `${this.targetOrigin}/login`,
-          'User-Agent': this.userAgent,
-          'accept-language': 'en-US,en;q=0.9'
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(10000)
-      });
+      let res;
+      try {
+        res = await doLoginFetch();
+      } catch (firstErr) {
+        try {
+          this.dnsResolver.invalidate(new URL(this.targetOrigin).hostname);
+        } catch {}
+        res = await doLoginFetch();
+      }
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok || detect2FaChallenge(data)) {

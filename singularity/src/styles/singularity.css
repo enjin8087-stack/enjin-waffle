@@ -220,6 +220,34 @@ body,
   border-color: var(--text);
 }
 
+.sg-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.sg-password-wrap input {
+  padding-right: 58px;
+}
+
+.sg-pass-toggle {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 4px 6px;
+}
+
+.sg-pass-toggle:hover {
+  color: var(--text);
+}
+
 .sg-error {
   font-size: 12px;
   color: var(--danger);

@@ -256,8 +256,15 @@ class SingularityEngine(
             .header("Accept-Language", "en-US,en;q=0.9")
             .build()
 
-        return try {
-            httpClient.newCall(req).execute().use { res ->
+        val loginPrimaryClient = httpClient.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1, Protocol.HTTP_2))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+
+        fun executeLoginCall(client: OkHttpClient): LoginResult {
+            client.newCall(req).execute().use { res ->
                 val bodyText = res.body?.string().orEmpty()
                 val parsed = try { JSONObject(bodyText) } catch (_: Exception) { null }
                 if (!res.isSuccessful || SingularityProtocol.detect2FaChallenge(parsed ?: bodyText)) {
@@ -285,10 +292,33 @@ class SingularityEngine(
                 username = cleanUser
                 password = pass
                 totpCode = code?.trim()?.ifEmpty { null }
-                activateSession(acquiredToken, cookieStr)
+                return activateSession(acquiredToken, cookieStr)
             }
-        } catch (err: Exception) {
-            LoginResult(false, "Network error: ${err.message ?: "Unable to connect"}")
+        }
+
+        return try {
+            executeLoginCall(loginPrimaryClient)
+        } catch (firstErr: Exception) {
+            // Wi-Fi fallback: evict stale pool/DNS, use DoH IPv4 + pure HTTP/1.1 with 15s timeout
+            try {
+                httpClient.connectionPool.evictAll()
+                val host = java.net.URI(targetOrigin).host
+                dnsCache.invalidate(host)
+                val dohFallbackClient = OkHttpClient.Builder()
+                    .dns(object : okhttp3.Dns {
+                        override fun lookup(hostname: String): List<java.net.InetAddress> {
+                            return dnsCache.lookupFreshWithDoh(hostname)
+                        }
+                    })
+                    .protocols(listOf(Protocol.HTTP_1_1))
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(15, TimeUnit.SECONDS)
+                    .writeTimeout(15, TimeUnit.SECONDS)
+                    .build()
+                executeLoginCall(dohFallbackClient)
+            } catch (retryErr: Exception) {
+                LoginResult(false, "Network error: ${retryErr.message ?: firstErr.message ?: "Unable to connect"}")
+            }
         }
     }
 
