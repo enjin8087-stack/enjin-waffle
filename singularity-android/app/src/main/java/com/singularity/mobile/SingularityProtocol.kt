@@ -19,6 +19,18 @@ object SingularityProtocol {
     private val jwtRegex = Regex("([A-Za-z0-9\\-_=]{20,}\\.[A-Za-z0-9\\-_=]{20,}\\.[A-Za-z0-9\\-_=]{20,})")
     private val numRegex = Regex("^[-+]?[0-9]*\\.?[0-9]+")
 
+    fun isForbiddenExchangePath(urlOrPath: String?): Boolean {
+        val s = (urlOrPath ?: "").lowercase()
+        if (s.isEmpty()) return false
+        if (s.contains("/api/login") || s.contains("/sock/topic/notification")) return false
+        if (s.contains("/payouts/") && s.contains("/accept")) return false
+        return s.contains("/payouts") ||
+            s.contains("/balance") ||
+            s.contains("/transactions") ||
+            s.contains("/cabinet") ||
+            s.contains("/history")
+    }
+
     fun buildRelayUrl(baseUrl: String?, endpoint: String = "/token"): String? {
         val cleanBase = (baseUrl ?: "").trim().trimEnd('/')
         if (cleanBase.isEmpty()) return null

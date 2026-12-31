@@ -1,6 +1,8 @@
 import http from 'node:http';
 import http2 from 'node:http2';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,8 +13,164 @@ import {
   SINGULARITY_CONFIG
 } from '../config.js';
 
-const BROWSER_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const DESKTOP_UA_POOL = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
+];
+
+export function hashSeed(input) {
+  let h = 2166136261;
+  const s = String(input || 'singularity');
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export function selectStableDesktopUserAgent(seed = `${os.hostname()}-${os.platform()}-${os.arch()}`) {
+  return DESKTOP_UA_POOL[hashSeed(seed) % DESKTOP_UA_POOL.length];
+}
+
+export function isForbiddenExchangePath(urlOrPath) {
+  const s = String(urlOrPath || '').toLowerCase();
+  if (!s) return false;
+  if (s.includes('/api/login') || s.includes('/sock/topic/notification')) return false;
+  if (s.includes('/payouts/') && s.includes('/accept')) return false;
+  return (
+    s.includes('/payouts') ||
+    s.includes('/balance') ||
+    s.includes('/transactions') ||
+    s.includes('/cabinet') ||
+    s.includes('/history')
+  );
+}
+
+/**
+ * Local 5-minute DNS cache with optional DoH warming (Cloudflare/Google) so reconnects
+ * never hammer local/upstream DNS and avoid slow IPv6 fallback stalls.
+ */
+export class CachedDnsResolver {
+  constructor({ ttlMs = 300000, dohFetcher = null, systemLookup = null } = {}) {
+    this.ttlMs = Math.max(5000, Number(ttlMs) || 300000);
+    this.cache = new Map();
+    this.inFlightLookups = new Map();
+    this.dohFetcher = dohFetcher || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
+    this.systemLookup = systemLookup || dns.lookup.bind(dns);
+  }
+
+  getCached(hostname) {
+    const entry = this.cache.get(hostname);
+    if (!entry) return null;
+    if (Date.now() >= entry.expiresAt) {
+      this.cache.delete(hostname);
+      return null;
+    }
+    return entry;
+  }
+
+  invalidate(hostname) {
+    if (hostname) this.cache.delete(hostname);
+  }
+
+  async resolveDoh(hostname) {
+    if (!this.dohFetcher || !hostname || hostname === '127.0.0.1' || hostname === 'localhost') return null;
+    const endpoints = [
+      `https://1.1.1.1/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+      `https://8.8.8.8/resolve?name=${encodeURIComponent(hostname)}&type=A`
+    ];
+    for (const url of endpoints) {
+      try {
+        const res = await this.dohFetcher(url, {
+          headers: { Accept: 'application/dns-json' },
+          signal: AbortSignal.timeout(2500)
+        });
+        if (!res.ok) continue;
+        const json = await res.json();
+        const answers = Array.isArray(json?.Answer) ? json.Answer : [];
+        const ips = answers
+          .filter((a) => a && Number(a.type) === 1 && typeof a.data === 'string' && /^\d+\.\d+\.\d+\.\d+$/.test(a.data))
+          .map((a) => a.data);
+        if (ips.length > 0) return ips;
+      } catch {}
+    }
+    return null;
+  }
+
+  resolveSystem(hostname) {
+    return new Promise((resolve) => {
+      this.systemLookup(hostname, { family: 4, all: true }, (err, records) => {
+        if (!err && Array.isArray(records) && records.length > 0) {
+          return resolve(records.map((r) => r.address));
+        }
+        this.systemLookup(hostname, (err2, address, family) => {
+          if (!err2 && address) return resolve([{ address, family: family || 4 }]);
+          return resolve(null);
+        });
+      });
+    });
+  }
+
+  async resolve(hostname) {
+    const cached = this.getCached(hostname);
+    if (cached) return cached;
+    if (this.inFlightLookups.has(hostname)) {
+      return this.inFlightLookups.get(hostname);
+    }
+
+    const p = (async () => {
+      const sysRecords = await this.resolveSystem(hostname);
+      let ips = Array.isArray(sysRecords)
+        ? sysRecords.map((r) => (typeof r === 'string' ? r : r.address)).filter(Boolean)
+        : [];
+      if (ips.length === 0) {
+        const dohIps = await this.resolveDoh(hostname);
+        if (dohIps && dohIps.length > 0) ips = dohIps;
+      }
+      if (ips.length > 0) {
+        const entry = { addresses: ips, idx: 0, expiresAt: Date.now() + this.ttlMs };
+        this.cache.set(hostname, entry);
+        return entry;
+      }
+      return null;
+    })().finally(() => {
+      this.inFlightLookups.delete(hostname);
+    });
+
+    this.inFlightLookups.set(hostname, p);
+    return p;
+  }
+
+  createLookupFn() {
+    return (hostname, options, callback) => {
+      const cb = typeof options === 'function' ? options : callback;
+      const opts = typeof options === 'object' && options !== null ? options : {};
+      const cached = this.getCached(hostname);
+      if (cached && cached.addresses.length > 0) {
+        if (opts.all) {
+          return cb(null, cached.addresses.map((address) => ({ address, family: 4 })));
+        }
+        const addr = cached.addresses[cached.idx % cached.addresses.length];
+        cached.idx = (cached.idx + 1) % cached.addresses.length;
+        return cb(null, addr, 4);
+      }
+      this.resolve(hostname).then((entry) => {
+        if (entry && entry.addresses.length > 0) {
+          if (opts.all) {
+            return cb(null, entry.addresses.map((address) => ({ address, family: 4 })));
+          }
+          const addr = entry.addresses[0];
+          return cb(null, addr, 4);
+        }
+        return this.systemLookup(hostname, opts, cb);
+      }).catch(() => this.systemLookup(hostname, opts, cb));
+    };
+  }
+}
+
+const BROWSER_UA = selectStableDesktopUserAgent();
 
 export function buildRelayUrl(baseUrl, endpoint = '/token') {
   const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
@@ -187,11 +345,25 @@ export class SingularityEngine {
     this.maxSessionWins = SINGULARITY_CONFIG.maxSessionWins;
     this.maxDebounceAttempts = SINGULARITY_CONFIG.maxDebounceAttempts;
     this.reprobeDelayMs = SINGULARITY_CONFIG.reprobeDelayMs;
+    this.reprobeJitterMaxMs = SINGULARITY_CONFIG.reprobeJitterMaxMs || 45;
     this.minutePaceCooldownEnabled = SINGULARITY_CONFIG.minutePaceCooldownEnabled;
     this.minutePaceDurationMs = SINGULARITY_CONFIG.minutePaceDurationMs;
-    this.humanJitterEnabled = SINGULARITY_CONFIG.humanJitterEnabled;
-    this.jitterMinMs = SINGULARITY_CONFIG.jitterMinMs;
-    this.jitterMaxMs = SINGULARITY_CONFIG.jitterMaxMs;
+    this.humanJitterEnabled = typeof options.humanJitterEnabled === 'boolean'
+      ? options.humanJitterEnabled
+      : SINGULARITY_CONFIG.humanJitterEnabled;
+    this.jitterMinMs = Number(options.jitterMinMs ?? SINGULARITY_CONFIG.jitterMinMs);
+    this.jitterMaxMs = Number(options.jitterMaxMs ?? SINGULARITY_CONFIG.jitterMaxMs);
+    this.dualWebSocketEnabled = typeof options.dualWebSocketEnabled === 'boolean'
+      ? options.dualWebSocketEnabled
+      : Boolean(SINGULARITY_CONFIG.dualWebSocketEnabled);
+    this.h2PoolSize = Math.max(1, Number(options.h2PoolSize ?? SINGULARITY_CONFIG.h2PoolSize ?? 1));
+    this.minClaimSpacingMs = Math.max(100, Number(options.minClaimSpacingMs ?? SINGULARITY_CONFIG.minClaimSpacingMs ?? 250));
+    this.maxClaimsPerMinute = Math.max(1, Number(options.maxClaimsPerMinute ?? SINGULARITY_CONFIG.maxClaimsPerMinute ?? 12));
+    this.rateLimitCooldownMs = Math.max(5000, Number(options.rateLimitCooldownMs ?? SINGULARITY_CONFIG.rateLimitCooldownMs ?? 30000));
+    this.serverBackoffMs = Math.max(5000, Number(options.serverBackoffMs ?? SINGULARITY_CONFIG.serverBackoffMs ?? 20000));
+    this.deviceDispersionMs = hashSeed(`${os.hostname()}-${process.pid}`) % 15;
+    this.userAgent = options.userAgent || BROWSER_UA;
+    this.dnsResolver = options.dnsResolver || new CachedDnsResolver({ ttlMs: SINGULARITY_CONFIG.dnsCacheTtlMs });
 
     // Counters & guards
     this.claimsToday = 0;
@@ -202,15 +374,18 @@ export class SingularityEngine {
     this.maxConsecutiveErrors = 4;
     this.minutePaceUntil = 0;
     this.simultaneousCooldownUntil = 0;
+    this.rateLimitCooldownUntil = 0;
+    this.serverBackoffUntil = 0;
     this.lastClaimDispatchTime = 0;
+    this.recentClaimTimestamps = [];
     this.lastRelaySig = null;
     this.lastRelayAt = 0;
 
     // Transport & memory sets
-    this.h2Pool = [null, null, null];
+    this.h2Pool = new Array(this.h2PoolSize).fill(null);
     this.h2PoolIndex = 0;
-    this.h2PoolPingTimers = [null, null, null];
-    this.h2PoolReconnectTimers = [null, null, null];
+    this.h2PoolPingTimers = new Array(this.h2PoolSize).fill(null);
+    this.h2PoolReconnectTimers = new Array(this.h2PoolSize).fill(null);
 
     this.wsClient = null;
     this.wsClientB = null;
@@ -270,6 +445,8 @@ export class SingularityEngine {
       minutePaceActive: paceRemaining > 0,
       minutePaceRemainingSec: paceRemaining,
       humanJitterEnabled: this.humanJitterEnabled,
+      rateLimitCooldownActive: Date.now() < this.rateLimitCooldownUntil || Date.now() < this.serverBackoffUntil,
+      dnsCachedHosts: this.dnsResolver.cache.size,
       claimsToday: this.claimsToday,
       sessionWinsCount: this.sessionWinsCount,
       maxSessionWins: this.maxSessionWins,
@@ -319,9 +496,10 @@ export class SingularityEngine {
     this.stopRenderKeepalive();
     if (!buildRelayUrl(this.renderUrl, this.renderEndpoint)) return;
     this.pingRenderKeepalive();
+    const jitterMs = Math.floor(Math.random() * 45000);
     this.renderKeepaliveTimer = setInterval(() => {
       this.pingRenderKeepalive();
-    }, this.renderKeepaliveIntervalMs);
+    }, this.renderKeepaliveIntervalMs + jitterMs);
     if (this.renderKeepaliveTimer.unref) this.renderKeepaliveTimer.unref();
   }
 
@@ -435,7 +613,7 @@ export class SingularityEngine {
           Accept: 'application/json, text/plain, */*',
           Origin: this.targetOrigin,
           Referer: `${this.targetOrigin}/login`,
-          'User-Agent': BROWSER_UA,
+          'User-Agent': this.userAgent,
           'accept-language': 'en-US,en;q=0.9'
         },
         body: JSON.stringify(body),
@@ -506,6 +684,10 @@ export class SingularityEngine {
     this.minutePaceUntil = 0;
 
     this.log('AUTH', `Session active for ${this.username || 'Trader'}`);
+    try {
+      const host = new URL(this.targetOrigin).hostname;
+      this.dnsResolver.resolve(host).catch(() => {});
+    } catch {}
     this.relayTokenToRender().catch(() => {});
     this.scheduleTokenRenewal();
     this.initHttp2Pool();
@@ -537,6 +719,9 @@ export class SingularityEngine {
     this.consecutiveErrors = 0;
     this.minutePaceUntil = 0;
     this.simultaneousCooldownUntil = 0;
+    this.rateLimitCooldownUntil = 0;
+    this.serverBackoffUntil = 0;
+    this.recentClaimTimestamps = [];
     this.claimedIds.clear();
     this.seenPayoutIds.clear();
     this.failedIds.clear();
@@ -641,8 +826,8 @@ export class SingularityEngine {
     }
     if (typeof humanJitterEnabled === 'boolean') {
       this.humanJitterEnabled = humanJitterEnabled;
-      this.jitterMinMs = humanJitterEnabled ? 15 : 0;
-      this.jitterMaxMs = humanJitterEnabled ? 45 : 0;
+      this.jitterMinMs = humanJitterEnabled ? SINGULARITY_CONFIG.jitterMinMs : 0;
+      this.jitterMaxMs = humanJitterEnabled ? SINGULARITY_CONFIG.jitterMaxMs : 0;
     }
     this.log('FILTER', `Updated: ₹${this.minAmount} – ${this.maxAmount > 0 ? `₹${this.maxAmount}` : 'Unlimited'} | 60s Pacer=${this.minutePaceCooldownEnabled}`);
     this.broadcastSnapshot();
@@ -662,7 +847,7 @@ export class SingularityEngine {
 
   generateReflexDelay() {
     if (!this.humanJitterEnabled || this.jitterMinMs >= this.jitterMaxMs) {
-      return this.jitterMinMs;
+      return Math.max(0, this.jitterMinMs);
     }
     let u = 0;
     let v = 0;
@@ -670,12 +855,12 @@ export class SingularityEngine {
     while (v === 0) v = Math.random();
     const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
     const mean = (this.jitterMinMs + this.jitterMaxMs) / 2;
-    const delay = Math.round(mean + z * 8.0);
-    return Math.max(this.jitterMinMs, Math.min(this.jitterMaxMs, delay));
+    const rawDelay = Math.round(mean + z * 8.0 + (this.deviceDispersionMs % 7));
+    return Math.max(this.jitterMinMs, Math.min(this.jitterMaxMs, rawDelay));
   }
 
   initHttp2Pool() {
-    for (let slot = 0; slot < 3; slot += 1) {
+    for (let slot = 0; slot < this.h2PoolSize; slot += 1) {
       this.initHttp2Session(slot);
     }
   }
@@ -692,6 +877,7 @@ export class SingularityEngine {
           initialWindowSize: 2097152,
           maxFrameSize: 16384
         },
+        lookup: this.dnsResolver.createLookupFn(),
         minVersion: 'TLSv1.3',
         maxVersion: 'TLSv1.3'
       });
@@ -704,29 +890,33 @@ export class SingularityEngine {
 
       client.on('error', () => {
         clearTimeout(this.h2PoolReconnectTimers[slot]);
+        try { this.dnsResolver.invalidate(new URL(this.targetOrigin).hostname); } catch {}
         if (!this.token) return;
-        this.h2PoolReconnectTimers[slot] = setTimeout(() => this.initHttp2Session(slot), 1200);
+        const backoff = 1500 + Math.floor(Math.random() * 1500);
+        this.h2PoolReconnectTimers[slot] = setTimeout(() => this.initHttp2Session(slot), backoff);
       });
 
       client.on('close', () => {
         clearInterval(this.h2PoolPingTimers[slot]);
         if (this.h2Pool[slot] !== client || !this.token) return;
         clearTimeout(this.h2PoolReconnectTimers[slot]);
-        this.h2PoolReconnectTimers[slot] = setTimeout(() => this.initHttp2Session(slot), 1200);
+        const backoff = 1500 + Math.floor(Math.random() * 1500);
+        this.h2PoolReconnectTimers[slot] = setTimeout(() => this.initHttp2Session(slot), backoff);
       });
 
       clearInterval(this.h2PoolPingTimers[slot]);
+      const pingInterval = 25000 + Math.floor(Math.random() * 10000);
       this.h2PoolPingTimers[slot] = setInterval(() => {
         if (client && !client.destroyed) {
           try { client.ping(() => {}); } catch {}
         }
-      }, 25000);
+      }, pingInterval);
       if (this.h2PoolPingTimers[slot].unref) this.h2PoolPingTimers[slot].unref();
     } catch {}
   }
 
   closeHttp2Pool() {
-    for (let slot = 0; slot < 3; slot += 1) {
+    for (let slot = 0; slot < this.h2PoolSize; slot += 1) {
       clearInterval(this.h2PoolPingTimers[slot]);
       clearTimeout(this.h2PoolReconnectTimers[slot]);
       if (this.h2Pool[slot] && !this.h2Pool[slot].destroyed) {
@@ -752,8 +942,10 @@ export class SingularityEngine {
     if (!this.token || typeof globalThis.WebSocket === 'undefined') return;
 
     this.connectSocketSlot('A');
-    this.wsLaunchBTimer = setTimeout(() => this.connectSocketSlot('B'), 800);
-    if (this.wsLaunchBTimer.unref) this.wsLaunchBTimer.unref();
+    if (this.dualWebSocketEnabled) {
+      this.wsLaunchBTimer = setTimeout(() => this.connectSocketSlot('B'), 800 + Math.floor(Math.random() * 400));
+      if (this.wsLaunchBTimer.unref) this.wsLaunchBTimer.unref();
+    }
 
     clearInterval(this.wsHealthTimer);
     this.wsHealthTimer = setInterval(() => {
@@ -776,7 +968,7 @@ export class SingularityEngine {
     const wsUrl = `${this.targetOrigin.replace(/^http/, 'ws')}/sock/topic/notification?authorization=${encodeURIComponent(this.token)}`;
     const headers = {
       Origin: this.targetOrigin,
-      'User-Agent': BROWSER_UA,
+      'User-Agent': this.userAgent,
       'accept-language': 'en-US,en;q=0.9'
     };
     if (this.cookies) headers.Cookie = this.cookies;
@@ -843,7 +1035,12 @@ export class SingularityEngine {
       }
 
       if (this.token) {
-        const delay = failures > 0 ? Math.min(20000, 1000 * Math.pow(2, Math.min(4, failures))) : (isA ? 1000 : 1500);
+        const baseDelay = failures > 0
+          ? Math.min(30000, 1500 * Math.pow(2, Math.min(4, failures)))
+          : (isA ? 1500 : 2200);
+        // Full-jitter backoff prevents 20-30 clients from reconnecting at the exact same ms
+        const jitterFactor = 0.6 + Math.random() * 0.8;
+        const delay = Math.round(baseDelay * jitterFactor);
         const timer = setTimeout(() => this.connectSocketSlot(slot), delay);
         if (timer.unref) timer.unref();
         if (isA) this.wsReconnectTimer = timer;
@@ -1032,9 +1229,12 @@ export class SingularityEngine {
   }
 
   dispatchClaimSingleBuffer(orderId, fiatAmount, capturedEpoch = null) {
+    const nowMs = Date.now();
     if (this.isPaused || (capturedEpoch !== null && capturedEpoch !== this.engineEpoch)) return false;
-    if (this.minutePaceCooldownEnabled && Date.now() < this.minutePaceUntil) return false;
-    if (Date.now() < this.simultaneousCooldownUntil) return false;
+    if (this.minutePaceCooldownEnabled && nowMs < this.minutePaceUntil) return false;
+    if (nowMs < this.simultaneousCooldownUntil) return false;
+    if (nowMs < this.rateLimitCooldownUntil) return false;
+    if (nowMs < this.serverBackoffUntil) return false;
     if (this.activeProcessingCount >= this.maxProcessingCap) return false;
     if (this.maxSessionWins > 0 && this.sessionWinsCount >= this.maxSessionWins) {
       this.pauseEngine(`AUTO_STOP_${this.maxSessionWins}_WINS`);
@@ -1042,21 +1242,27 @@ export class SingularityEngine {
     }
     if (!orderId || typeof orderId !== 'string' || orderId.length < 8) return false;
     if (this.claimedIds.has(orderId)) return false;
-    if (this.inFlight.size >= this.h2Pool.length && !this.inFlight.has(orderId)) return false;
+    if (this.inFlight.size >= this.maxProcessingCap && !this.inFlight.has(orderId)) return false;
 
-    const nowMs = Date.now();
-    if (nowMs - this.lastClaimDispatchTime < 100) return false;
-    this.lastClaimDispatchTime = nowMs;
+    if (nowMs - this.lastClaimDispatchTime < this.minClaimSpacingMs) return false;
+
+    // Sliding 60s claim budget prevents runaway API bursts across distributed users
+    this.recentClaimTimestamps = this.recentClaimTimestamps.filter((ts) => nowMs - ts < 60000);
+    if (this.recentClaimTimestamps.length >= this.maxClaimsPerMinute) return false;
 
     const failExp = this.failedIds.get(orderId);
     if (failExp && nowMs < failExp) return false;
 
+    const reqPath = `${this.pathPrefix}${orderId}${this.pathSuffix}`;
+    if (isForbiddenExchangePath(reqPath)) return false;
+
     const client = this.getHealthyH2Client();
     if (!client || client.destroyed) return false;
 
+    this.lastClaimDispatchTime = nowMs;
+    this.recentClaimTimestamps.push(nowMs);
     this.inFlight.add(orderId);
     const t0 = performance.now();
-    const reqPath = `${this.pathPrefix}${orderId}${this.pathSuffix}`;
 
     try {
       const reqHeaders = {
@@ -1069,7 +1275,7 @@ export class SingularityEngine {
         'accept-language': 'en-US,en;q=0.9',
         origin: this.targetOrigin,
         referer: `${this.targetOrigin}/pwa/app/buy`,
-        'user-agent': BROWSER_UA
+        'user-agent': this.userAgent
       };
       if (this.cookies) reqHeaders.cookie = this.cookies;
 
@@ -1098,96 +1304,7 @@ export class SingularityEngine {
         this.inFlight.delete(orderId);
         this.quarantinedInFlight.delete(orderId);
 
-        let body = null;
-        try { body = JSON.parse(responseData); } catch {}
-
-        if (statusCode === 200 || statusCode === 201) {
-          if (this.reprobeTimers.has(orderId)) {
-            clearTimeout(this.reprobeTimers.get(orderId));
-            this.reprobeTimers.delete(orderId);
-          }
-          this.debounceAttempts.delete(orderId);
-          this.claimedIds.add(orderId);
-          this.failedIds.delete(orderId);
-          this.recentOrders.delete(orderId);
-          this.claimsToday += 1;
-          this.sessionWinsCount += 1;
-          this.totalFiatClaimed += Number(fiatAmount || 0);
-          this.consecutiveErrors = 0;
-          this.activeProcessingCount += 1;
-
-          if (this.minutePaceCooldownEnabled) {
-            this.minutePaceUntil = Date.now() + this.minutePaceDurationMs;
-          }
-          if (this.maxSessionWins > 0 && this.sessionWinsCount >= this.maxSessionWins) {
-            this.pauseEngine(`AUTO_STOP_${this.maxSessionWins}_WINS`);
-          }
-
-          this.log('CLAIM', `WON ${orderId.slice(0, 8)} (₹${fiatAmount}) in ${latency}ms${wasQuarantined ? ' [post-stop]' : ''}`);
-          this.broadcastSse({
-            type: 'CLAIM_SUCCESS',
-            order: { id: orderId, fiatAmount, latency },
-            status: this.getStatusSnapshot()
-          });
-          this.broadcastSnapshot();
-          return;
-        }
-
-        this.recentOrders.delete(orderId);
-        if (wasQuarantined || this.isPaused) return;
-
-        const lower = responseData.toLowerCase();
-        const isAuthErr = statusCode === 401 || statusCode === 403 || lower.includes('unauthorized') || lower.includes('token');
-        const isDebounce = statusCode === 429 && (body?.error === 'ERROR_DEBOUNCE' || responseData.includes('processed'));
-
-        if (isDebounce) {
-          const attempts = (this.debounceAttempts.get(orderId) || 0) + 1;
-          this.debounceAttempts.set(orderId, attempts);
-          if (attempts <= this.maxDebounceAttempts) {
-            const delay = Math.max(60, this.reprobeDelayMs + Math.floor(Math.random() * 4));
-            this.failedIds.set(orderId, Date.now() + delay);
-            const reprobeEpoch = this.engineEpoch;
-            const timer = setTimeout(() => {
-              this.reprobeTimers.delete(orderId);
-              if (!this.isPaused && this.engineEpoch === reprobeEpoch && !this.claimedIds.has(orderId) && !this.inFlight.has(orderId)) {
-                this.failedIds.delete(orderId);
-                this.dispatchClaimSingleBuffer(orderId, fiatAmount, reprobeEpoch);
-              }
-            }, delay);
-            this.reprobeTimers.set(orderId, timer);
-          } else {
-            this.failedIds.set(orderId, Date.now() + 30000);
-            this.debounceAttempts.delete(orderId);
-          }
-          this.pivotToNextOrder(orderId);
-        } else if (statusCode === 424 || lower.includes('simultaneous')) {
-          this.failedIds.set(orderId, Date.now() + 60000);
-          this.simultaneousCooldownUntil = Date.now() + 15000;
-          this.broadcastSse({
-            type: 'ENGINE_NOTICE',
-            health: 'WAIT',
-            message: 'Please wait 15 seconds. You already have an active payout in progress on your account.'
-          });
-          this.pivotToNextOrder(orderId);
-        } else if (isAuthErr) {
-          this.consecutiveErrors += 1;
-          this.failedIds.set(orderId, Date.now() + 20000);
-          if (this.consecutiveErrors >= this.maxConsecutiveErrors || !this.username || !this.password) {
-            this.pauseEngine('AUTH_FATAL');
-            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Your session could not be verified. Please contact the developer.' });
-          } else {
-            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Please wait a moment while your session refreshes.' });
-            this.renewTokenOverlapping().catch(() => {});
-          }
-        } else {
-          this.failedIds.set(orderId, Date.now() + 30000);
-          this.pivotToNextOrder(orderId);
-        }
-
-        if (this.consecutiveErrors >= this.maxConsecutiveErrors && !this.isPaused) {
-          this.pauseEngine('CONSECUTIVE_ERRORS');
-          this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Something interrupted the session, so it was paused safely. Please contact the developer.' });
-        }
+        this.handleClaimResponse(orderId, fiatAmount, statusCode, responseData, latency, wasQuarantined);
       });
 
       req.on('error', () => {
@@ -1195,12 +1312,126 @@ export class SingularityEngine {
         this.quarantinedInFlight.delete(orderId);
         this.consecutiveErrors += 1;
         this.failedIds.set(orderId, Date.now() + 5000);
+        try { this.dnsResolver.invalidate(new URL(this.targetOrigin).hostname); } catch {}
       });
     } catch {
       this.inFlight.delete(orderId);
       this.quarantinedInFlight.delete(orderId);
     }
     return true;
+  }
+
+  handleClaimResponse(orderId, fiatAmount, statusCode, responseData, latency = 0, wasQuarantined = false) {
+    let body = null;
+    try { body = JSON.parse(responseData); } catch {}
+
+    if (statusCode === 200 || statusCode === 201) {
+      if (this.reprobeTimers.has(orderId)) {
+        clearTimeout(this.reprobeTimers.get(orderId));
+        this.reprobeTimers.delete(orderId);
+      }
+      this.debounceAttempts.delete(orderId);
+      this.claimedIds.add(orderId);
+      this.failedIds.delete(orderId);
+      this.recentOrders.delete(orderId);
+      this.claimsToday += 1;
+      this.sessionWinsCount += 1;
+      this.totalFiatClaimed += Number(fiatAmount || 0);
+      this.consecutiveErrors = 0;
+      this.activeProcessingCount += 1;
+
+      if (this.minutePaceCooldownEnabled) {
+        this.minutePaceUntil = Date.now() + this.minutePaceDurationMs;
+      }
+      if (this.maxSessionWins > 0 && this.sessionWinsCount >= this.maxSessionWins) {
+        this.pauseEngine(`AUTO_STOP_${this.maxSessionWins}_WINS`);
+      }
+
+      this.log('CLAIM', `WON ${orderId.slice(0, 8)} (₹${fiatAmount}) in ${latency}ms${wasQuarantined ? ' [post-stop]' : ''}`);
+      this.broadcastSse({
+        type: 'CLAIM_SUCCESS',
+        order: { id: orderId, fiatAmount, latency },
+        status: this.getStatusSnapshot()
+      });
+      this.broadcastSnapshot();
+      return;
+    }
+
+    this.recentOrders.delete(orderId);
+    if (wasQuarantined || this.isPaused) return;
+
+    const lower = String(responseData || '').toLowerCase();
+    const isAuthErr = statusCode === 401 || statusCode === 403 || lower.includes('unauthorized') || lower.includes('token');
+    const isDebounce = statusCode === 429 && (body?.error === 'ERROR_DEBOUNCE' || lower.includes('processed'));
+
+    if (isDebounce) {
+      const attempts = (this.debounceAttempts.get(orderId) || 0) + 1;
+      this.debounceAttempts.set(orderId, attempts);
+      if (attempts <= this.maxDebounceAttempts) {
+        const delay = Math.max(80, this.reprobeDelayMs + Math.floor(Math.random() * this.reprobeJitterMaxMs));
+        this.failedIds.set(orderId, Date.now() + delay);
+        const reprobeEpoch = this.engineEpoch;
+        const timer = setTimeout(() => {
+          this.reprobeTimers.delete(orderId);
+          if (!this.isPaused && this.engineEpoch === reprobeEpoch && !this.claimedIds.has(orderId) && !this.inFlight.has(orderId)) {
+            this.failedIds.delete(orderId);
+            this.dispatchClaimSingleBuffer(orderId, fiatAmount, reprobeEpoch);
+          }
+        }, delay);
+        this.reprobeTimers.set(orderId, timer);
+      } else {
+        this.failedIds.set(orderId, Date.now() + 30000);
+        this.debounceAttempts.delete(orderId);
+      }
+      this.pivotToNextOrder(orderId);
+    } else if (statusCode === 429) {
+      // Non-debounce 429 means true server rate limit: engage global cooldown immediately
+      this.failedIds.set(orderId, Date.now() + 60000);
+      this.rateLimitCooldownUntil = Date.now() + this.rateLimitCooldownMs;
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'WAIT',
+        message: 'Please wait 30 seconds. Activity is temporarily busy.'
+      });
+    } else if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
+      this.failedIds.set(orderId, Date.now() + 60000);
+      this.serverBackoffUntil = Date.now() + this.serverBackoffMs;
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'WAIT',
+        message: 'Please wait 20 seconds while the service recovers.'
+      });
+    } else if (statusCode === 423 || lower.includes('first_n_amount')) {
+      this.failedIds.set(orderId, Date.now() + 60000);
+      this.pivotToNextOrder(orderId);
+    } else if (statusCode === 424 || lower.includes('simultaneous')) {
+      this.failedIds.set(orderId, Date.now() + 60000);
+      this.simultaneousCooldownUntil = Date.now() + 15000;
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'WAIT',
+        message: 'Please wait 15 seconds. You already have an active payout in progress on your account.'
+      });
+      this.pivotToNextOrder(orderId);
+    } else if (isAuthErr) {
+      this.consecutiveErrors += 1;
+      this.failedIds.set(orderId, Date.now() + 20000);
+      if (this.consecutiveErrors >= this.maxConsecutiveErrors || !this.username || !this.password) {
+        this.pauseEngine('AUTH_FATAL');
+        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Your session could not be verified. Please contact the developer.' });
+      } else {
+        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Please wait a moment while your session refreshes.' });
+        this.renewTokenOverlapping().catch(() => {});
+      }
+    } else {
+      this.failedIds.set(orderId, Date.now() + 30000);
+      this.pivotToNextOrder(orderId);
+    }
+
+    if (this.consecutiveErrors >= this.maxConsecutiveErrors && !this.isPaused) {
+      this.pauseEngine('CONSECUTIVE_ERRORS');
+      this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Something interrupted the session, so it was paused safely. Please contact the developer.' });
+    }
   }
 
   readJsonBody(req) {

@@ -7,9 +7,12 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import {
   SingularityEngine,
+  CachedDnsResolver,
   buildRelayUrl,
   normalizeFilterBounds,
-  decodeJwtPayload
+  decodeJwtPayload,
+  isForbiddenExchangePath,
+  selectStableDesktopUserAgent
 } from '../engine/singularity-engine.mjs';
 
 const require = createRequire(import.meta.url);
@@ -237,4 +240,96 @@ test('Singularity OTA updater downloads, verifies SHA-256, and stages newer app 
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('Anti-collision defaults: single WS, single H2, stochastic jitter, stable UAs, and forbidden-path guard', () => {
+  const engine = new SingularityEngine({ port: 0, renderUrl: '' });
+  assert.equal(engine.dualWebSocketEnabled, false);
+  assert.equal(engine.h2PoolSize, 1);
+  assert.equal(engine.humanJitterEnabled, true);
+  assert.ok(engine.minClaimSpacingMs >= 250);
+  assert.ok(engine.maxClaimsPerMinute <= 12);
+
+  for (let i = 0; i < 30; i += 1) {
+    const delay = engine.generateReflexDelay();
+    assert.ok(delay >= 18 && delay <= 55, `Expected jitter in [18, 55], got ${delay}`);
+  }
+
+  // Distinct machine seeds naturally get distributed realistic desktop UAs
+  const uas = new Set();
+  for (let i = 0; i < 20; i += 1) {
+    uas.add(selectStableDesktopUserAgent(`pc-host-${i}`));
+  }
+  assert.ok(uas.size >= 2);
+  assert.equal(selectStableDesktopUserAgent('pc-alpha'), selectStableDesktopUserAgent('pc-alpha'));
+
+  // Zero REST polling / cabinet scraping path guard
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/payouts'), true);
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/balance'), true);
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/transactions'), true);
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/payouts/ord-12345678/accept'), false);
+  assert.equal(isForbiddenExchangePath('/api/login'), false);
+});
+
+test('CachedDnsResolver caches IPv4 records, avoids repeated lookups, and invalidates on error', async () => {
+  let sysCalls = 0;
+  const resolver = new CachedDnsResolver({
+    ttlMs: 60000,
+    systemLookup: (_host, opts, cb) => {
+      sysCalls += 1;
+      const callback = typeof opts === 'function' ? opts : cb;
+      if (typeof opts === 'object' && opts?.all) {
+        return callback(null, [{ address: '203.0.113.10', family: 4 }]);
+      }
+      return callback(null, '203.0.113.10', 4);
+    }
+  });
+
+  const first = await resolver.resolve('exchange.example');
+  const second = await resolver.resolve('exchange.example');
+  assert.deepEqual(first.addresses, ['203.0.113.10']);
+  assert.equal(second, first);
+  assert.equal(sysCalls, 1);
+
+  resolver.invalidate('exchange.example');
+  await resolver.resolve('exchange.example');
+  assert.equal(sysCalls, 2);
+});
+
+test('Rate-limit (429), overload (503), safe 423 discard, and per-minute budget protect servers', () => {
+  const engine = new SingularityEngine({ port: 0, renderUrl: '' });
+  engine.initHttp2Pool = () => {};
+  engine.initWebSocket = () => {};
+  engine.h2Pool = [{ destroyed: false, closed: false, request: () => { throw new Error('stub'); } }];
+  engine.token = makeFakeJwt('rate_guard_user');
+  engine.isPaused = false;
+  engine.maxClaimsPerMinute = 3;
+  engine.minClaimSpacingMs = 100;
+
+  // Non-debounce 429 engages 30s global cooldown without tripping fatal error breaker
+  engine.handleClaimResponse('order-aaaaaaaa', 25000, 429, JSON.stringify({ error: 'TOO_MANY_REQUESTS' }), 10, false);
+  assert.ok(engine.rateLimitCooldownUntil > Date.now());
+  assert.equal(engine.isPaused, false);
+  assert.equal(engine.consecutiveErrors, 0);
+  assert.equal(engine.dispatchClaimSingleBuffer('order-bbbbbbbb', 25000, engine.engineEpoch), false);
+
+  // Reset rateLimitCooldownUntil and test 503 overload backoff
+  engine.rateLimitCooldownUntil = 0;
+  engine.handleClaimResponse('order-bbbbbbbb', 25000, 503, 'Service Unavailable', 10, false);
+  assert.ok(engine.serverBackoffUntil > Date.now());
+  assert.equal(engine.isPaused, false);
+  assert.equal(engine.consecutiveErrors, 0);
+  assert.equal(engine.dispatchClaimSingleBuffer('order-cccccccc', 25000, engine.engineEpoch), false);
+
+  // 423 limit does not trip error breaker
+  engine.serverBackoffUntil = 0;
+  engine.handleClaimResponse('order-cccccccc', 25000, 423, JSON.stringify({ error: 'ERROR_PAYOUT_FIRST_N_AMOUNT_FIAT_EXCEEDED' }), 10, false);
+  assert.equal(engine.consecutiveErrors, 0);
+  assert.ok(engine.failedIds.has('order-cccccccc'));
+
+  // Sliding 60s budget caps dispatches once maxClaimsPerMinute (3) is reached
+  const now = Date.now();
+  engine.recentClaimTimestamps = [now - 1000, now - 500, now - 200];
+  engine.lastClaimDispatchTime = now - 1000;
+  assert.equal(engine.dispatchClaimSingleBuffer('order-dddddddd', 25000, engine.engineEpoch), false);
 });

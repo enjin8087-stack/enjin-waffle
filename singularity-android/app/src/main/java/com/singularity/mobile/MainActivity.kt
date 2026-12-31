@@ -306,7 +306,11 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         activeNoticeDialog = AlertDialog.Builder(this)
             .setTitle(title)
             .setMessage(message)
-            .setPositiveButton("OK", null)
+            .setPositiveButton("OK") { _, _ ->
+                if (currentSnapshot.authenticated && !currentSnapshot.isPaused && currentSliderState == SliderHealth.WAIT) {
+                    updateBorderSlider(SliderHealth.HEALTHY)
+                }
+            }
             .show()
     }
 
@@ -379,7 +383,10 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             tvCircleTitle.setTextColor(0xFFFFFFFF.toInt())
             tvCircleSub.text = if (snapshot.wsConnected) "Live Wire" else "Connecting..."
             tvCircleSub.setTextColor(0xFFE6FFFA.toInt())
-            if (currentSliderState != SliderHealth.HEALTHY && currentSliderState != SliderHealth.CONNECTING) {
+            if (activeNoticeDialog?.isShowing != true &&
+                currentSliderState != SliderHealth.HEALTHY &&
+                currentSliderState != SliderHealth.CONNECTING
+            ) {
                 updateBorderSlider(SliderHealth.HEALTHY)
             }
         } else {
