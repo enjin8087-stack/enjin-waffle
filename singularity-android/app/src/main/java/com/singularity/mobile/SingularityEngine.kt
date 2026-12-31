@@ -594,7 +594,7 @@ class SingularityEngine(
                     wsBFailures.incrementAndGet()
                 }
                 if (!isPaused.get() && !wsAConnected.get() && !wsBConnected.get()) {
-                    listener?.onEngineNotice(SliderHealth.WAIT, "Wait — reconnecting push stream")
+                    listener?.onEngineNotice(SliderHealth.WAIT, "Please wait a moment while the connection reconnects.")
                 }
                 notifySnapshot()
                 scheduleSocketReconnect(slot)
@@ -699,7 +699,9 @@ class SingularityEngine(
                     }
                 }
 
-                listener?.onOrderArrived(evt.id, evt.fiatAmount)
+                if (!isPaused.get()) {
+                    listener?.onOrderArrived(evt.id, evt.fiatAmount)
+                }
 
                 if (isPaused.get() || !isAmountInFilter(evt.fiatAmount)) return
                 if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return
@@ -869,16 +871,19 @@ class SingularityEngine(
                 } else if (status == 424 || lower.contains("simultaneous")) {
                     failedIds[orderId] = System.currentTimeMillis() + 60_000L
                     simultaneousCooldownUntilMs.set(System.currentTimeMillis() + 15_000L)
-                    listener?.onEngineNotice(SliderHealth.WAIT, "Wait — exchange simultaneous cooldown (15s)")
+                    listener?.onEngineNotice(
+                        SliderHealth.WAIT,
+                        "Please wait 15 seconds. You already have an active payout in progress on your account."
+                    )
                     pivotToNextOrder(orderId)
                 } else if (isAuthErr) {
                     val errCount = consecutiveErrors.incrementAndGet()
                     failedIds[orderId] = System.currentTimeMillis() + 20_000L
                     if (errCount >= 4 || username.isNullOrBlank() || password.isNullOrBlank()) {
                         stopEngine()
-                        listener?.onEngineNotice(SliderHealth.FATAL, "Session authorization rejected (HTTP $status). Please contact the developer.")
+                        listener?.onEngineNotice(SliderHealth.FATAL, "Your session could not be verified. Please contact the developer.")
                     } else {
-                        listener?.onEngineNotice(SliderHealth.WAIT, "Wait — refreshing session safely")
+                        listener?.onEngineNotice(SliderHealth.WAIT, "Please wait a moment while your session refreshes.")
                         executor.execute { renewTokenOverlapping() }
                     }
                 } else {
@@ -888,7 +893,7 @@ class SingularityEngine(
 
                 if (consecutiveErrors.get() >= 4 && !isPaused.get()) {
                     stopEngine()
-                    listener?.onEngineNotice(SliderHealth.FATAL, "Multiple wire errors detected. Stopped safely to protect your account. Please contact the developer.")
+                    listener?.onEngineNotice(SliderHealth.FATAL, "Something interrupted the session, so it was paused safely. Please contact the developer.")
                 }
             }
         })

@@ -436,7 +436,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     }
 
     override fun onOrderArrived(orderId: String, fiatAmount: Double) {
-        WinAudioPlayer.playTiding(applicationContext)
+        // Silent until a payout is actually accepted.
     }
 
     override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {

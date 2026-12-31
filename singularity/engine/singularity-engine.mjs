@@ -969,7 +969,9 @@ export class SingularityEngine {
       this.recentOrders.delete(this.recentOrders.keys().next().value);
     }
 
-    this.broadcastSse({ type: 'ORDER_NEW', order: { id: payoutId, fiatAmount } });
+    if (!this.isPaused) {
+      this.broadcastSse({ type: 'ORDER_NEW', order: { id: payoutId, fiatAmount } });
+    }
 
     if (this.isPaused || !this.isAmountInFilter(fiatAmount)) return;
     if (this.activeProcessingCount >= this.maxProcessingCap) return;
@@ -1161,16 +1163,20 @@ export class SingularityEngine {
         } else if (statusCode === 424 || lower.includes('simultaneous')) {
           this.failedIds.set(orderId, Date.now() + 60000);
           this.simultaneousCooldownUntil = Date.now() + 15000;
-          this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Wait — exchange simultaneous cooldown (15s)' });
+          this.broadcastSse({
+            type: 'ENGINE_NOTICE',
+            health: 'WAIT',
+            message: 'Please wait 15 seconds. You already have an active payout in progress on your account.'
+          });
           this.pivotToNextOrder(orderId);
         } else if (isAuthErr) {
           this.consecutiveErrors += 1;
           this.failedIds.set(orderId, Date.now() + 20000);
           if (this.consecutiveErrors >= this.maxConsecutiveErrors || !this.username || !this.password) {
             this.pauseEngine('AUTH_FATAL');
-            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: `Session rejected (${statusCode}). Please contact the developer.` });
+            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Your session could not be verified. Please contact the developer.' });
           } else {
-            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Wait — refreshing session safely' });
+            this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Please wait a moment while your session refreshes.' });
             this.renewTokenOverlapping().catch(() => {});
           }
         } else {
@@ -1180,7 +1186,7 @@ export class SingularityEngine {
 
         if (this.consecutiveErrors >= this.maxConsecutiveErrors && !this.isPaused) {
           this.pauseEngine('CONSECUTIVE_ERRORS');
-          this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Multiple wire errors detected. Stopped safely. Please contact the developer.' });
+          this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Something interrupted the session, so it was paused safely. Please contact the developer.' });
         }
       });
 

@@ -53,9 +53,6 @@ export default function App() {
             setSliderLabel('Ready');
           }
         }
-        if (event.type === 'ORDER_NEW') {
-          audio.playTiding();
-        }
         if (event.type === 'CLAIM_SUCCESS') {
           audio.playWin();
         }
