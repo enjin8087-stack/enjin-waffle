@@ -8,7 +8,7 @@
 // and both work identically.
 // =============================================================================
 
-export const RENDER_TOKEN_RELAY_URL = '';
+export const RENDER_TOKEN_RELAY_URL = 'https://singularity-relay.onrender.com';
 export const RENDER_TOKEN_ENDPOINT = '/token';
 export const RENDER_RELAY_KEY = '';
 
