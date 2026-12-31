@@ -6,7 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -46,10 +46,8 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private lateinit var btnSignIn: Button
 
     private lateinit var controlView: LinearLayout
-    private lateinit var leftSliderTrack: FrameLayout
-    private lateinit var leftSliderFill: View
-    private lateinit var leftSliderThumb: View
-    private lateinit var tvSliderLabel: TextView
+    private lateinit var borderSliderTrack: FrameLayout
+    private lateinit var borderSliderBar: View
     private lateinit var btnCircleStart: LinearLayout
     private lateinit var tvCircleTitle: TextView
     private lateinit var tvCircleSub: TextView
@@ -66,7 +64,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
 
     private var customFilterMode = false
     private var currentSnapshot = SingularityStatusSnapshot()
-    private var currentSliderFraction = 0.22f
+    private var currentSliderState = SliderHealth.IDLE
     private var sliderAnimator: ValueAnimator? = null
     private var activeNoticeDialog: AlertDialog? = null
 
@@ -109,10 +107,8 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         btnSignIn = findViewById(R.id.btnSignIn)
 
         controlView = findViewById(R.id.controlView)
-        leftSliderTrack = findViewById(R.id.leftSliderTrack)
-        leftSliderFill = findViewById(R.id.leftSliderFill)
-        leftSliderThumb = findViewById(R.id.leftSliderThumb)
-        tvSliderLabel = findViewById(R.id.tvSliderLabel)
+        borderSliderTrack = findViewById(R.id.borderSliderTrack)
+        borderSliderBar = findViewById(R.id.borderSliderBar)
         btnCircleStart = findViewById(R.id.btnCircleStart)
         tvCircleTitle = findViewById(R.id.tvCircleTitle)
         tvCircleSub = findViewById(R.id.tvCircleSub)
@@ -200,7 +196,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
                     } else {
                         etPassword.setText("")
                         etTwoFactor.setText("")
-                        animateLeftSlider(0.22f, isWait = false, label = "Ready")
+                        updateBorderSlider(SliderHealth.IDLE)
                         result.snapshot?.let { renderSnapshot(it) }
                     }
                 }
@@ -209,10 +205,10 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
 
         btnCircleStart.setOnClickListener {
             if (currentSnapshot.isPaused) {
-                animateLeftSlider(1f, isWait = false, label = "Active")
+                updateBorderSlider(SliderHealth.HEALTHY)
                 engine.startEngine()
             } else {
-                animateLeftSlider(0.22f, isWait = false, label = "Ready")
+                updateBorderSlider(SliderHealth.IDLE)
                 engine.stopEngine()
             }
         }
@@ -220,7 +216,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         btnLogout.setOnClickListener {
             customFilterMode = false
             tvFilterFeedback.visibility = View.GONE
-            animateLeftSlider(0.22f, isWait = false, label = "Ready")
+            updateBorderSlider(SliderHealth.IDLE)
             engine.logout()
         }
 
@@ -258,46 +254,50 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         }
     }
 
-    private fun animateLeftSlider(targetFraction: Float, isWait: Boolean, label: String) {
-        tvSliderLabel.text = label
-        tvSliderLabel.setTextColor(
-            if (isWait) ContextCompat.getColor(this, R.color.sg_warn_text) else 0xFF3B82F6.toInt()
-        )
-        leftSliderFill.setBackgroundResource(
-            if (isWait) R.drawable.bg_slider_fill_wait else R.drawable.bg_slider_fill_live
-        )
-        leftSliderThumb.setBackgroundResource(
-            if (isWait) R.drawable.dot_slider_wait else R.drawable.dot_slider_blue
-        )
-
+    private fun updateBorderSlider(health: SliderHealth) {
+        currentSliderState = health
         sliderAnimator?.cancel()
-        val startFraction = currentSliderFraction
-        sliderAnimator = ValueAnimator.ofFloat(startFraction, targetFraction.coerceIn(0f, 1f)).apply {
-            duration = 280L
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { anim ->
-                val f = anim.animatedValue as Float
-                currentSliderFraction = f
-                applySliderWidth(f)
-            }
-            start()
-        }
-    }
+        sliderAnimator = null
 
-    private fun applySliderWidth(fraction: Float) {
-        val trackWidth = leftSliderTrack.width
-        if (trackWidth <= 0) {
-            leftSliderTrack.post { applySliderWidth(fraction) }
+        val trackW = borderSliderTrack.width
+        if (trackW <= 0) {
+            borderSliderTrack.post { updateBorderSlider(health) }
             return
         }
-        val fillWidth = (trackWidth * fraction.coerceIn(0f, 1f)).toInt().coerceAtLeast(16)
-        val lp = leftSliderFill.layoutParams
-        lp.width = fillWidth
-        leftSliderFill.layoutParams = lp
 
-        val thumbW = leftSliderThumb.width.takeIf { it > 0 } ?: 24
-        val maxX = (trackWidth - thumbW).coerceAtLeast(0).toFloat()
-        leftSliderThumb.translationX = ((fillWidth - thumbW / 2f).coerceIn(0f, maxX))
+        when (health) {
+            SliderHealth.IDLE -> {
+                borderSliderTrack.setBackgroundColor(0xFFEFF6FF.toInt())
+                borderSliderBar.setBackgroundColor(0xFF93C5FD.toInt())
+                borderSliderBar.layoutParams = borderSliderBar.layoutParams.apply {
+                    width = (trackW * 0.18f).toInt().coerceAtLeast(24)
+                }
+                borderSliderBar.translationX = 0f
+            }
+            SliderHealth.CONNECTING, SliderHealth.HEALTHY -> {
+                borderSliderTrack.setBackgroundColor(0xFFEFF6FF.toInt())
+                borderSliderBar.setBackgroundColor(0xFF3B82F6.toInt())
+                val barW = (trackW * 0.34f).toInt().coerceAtLeast(60)
+                borderSliderBar.layoutParams = borderSliderBar.layoutParams.apply { width = barW }
+                sliderAnimator = ValueAnimator.ofFloat(-barW.toFloat(), trackW.toFloat()).apply {
+                    duration = 900L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = LinearInterpolator()
+                    addUpdateListener { anim ->
+                        borderSliderBar.translationX = anim.animatedValue as Float
+                    }
+                    start()
+                }
+            }
+            SliderHealth.WAIT, SliderHealth.FATAL -> {
+                borderSliderTrack.setBackgroundColor(0xFFFFFBEB.toInt())
+                borderSliderBar.setBackgroundColor(0xFFF59E0B.toInt())
+                borderSliderBar.layoutParams = borderSliderBar.layoutParams.apply {
+                    width = (trackW * 0.50f).toInt()
+                }
+                borderSliderBar.translationX = 0f
+            }
+        }
     }
 
     private fun showNoticePopup(title: String, message: String) {
@@ -336,6 +336,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         if (!isAuth) {
             loginCard.visibility = View.VISIBLE
             controlView.visibility = View.GONE
+            borderSliderTrack.visibility = View.GONE
             tvUserChip.visibility = View.GONE
             tvWinsChip.visibility = View.GONE
             applyStatusPill("OFFLINE", R.drawable.bg_status_offline, R.drawable.dot_offline, R.color.sg_muted)
@@ -344,6 +345,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
 
         loginCard.visibility = View.GONE
         controlView.visibility = View.VISIBLE
+        borderSliderTrack.visibility = View.VISIBLE
 
         if (!snapshot.username.isNullOrBlank()) {
             tvUserChip.text = snapshot.username
@@ -377,14 +379,19 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             tvCircleTitle.setTextColor(0xFFFFFFFF.toInt())
             tvCircleSub.text = if (snapshot.wsConnected) "Live Wire" else "Connecting..."
             tvCircleSub.setTextColor(0xFFE6FFFA.toInt())
+            if (currentSliderState != SliderHealth.HEALTHY && currentSliderState != SliderHealth.CONNECTING) {
+                updateBorderSlider(SliderHealth.HEALTHY)
+            }
         } else {
             btnCircleStart.setBackgroundResource(R.drawable.bg_circle_standby)
             tvCircleTitle.text = "START"
             tvCircleTitle.setTextColor(ContextCompat.getColor(this, R.color.sg_text))
             tvCircleSub.text = "Standby"
             tvCircleSub.setTextColor(ContextCompat.getColor(this, R.color.sg_muted))
-            if (tvSliderLabel.text != "Wait") {
-                applySliderWidth(currentSliderFraction.coerceAtLeast(0.22f))
+            if (currentSliderState != SliderHealth.WAIT && currentSliderState != SliderHealth.FATAL && currentSliderState != SliderHealth.IDLE) {
+                updateBorderSlider(SliderHealth.IDLE)
+            } else if (currentSliderState == SliderHealth.IDLE && sliderAnimator == null) {
+                updateBorderSlider(SliderHealth.IDLE)
             }
         }
 
@@ -438,7 +445,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
 
     override fun onAuthExpired(message: String) {
         runOnUiThread {
-            animateLeftSlider(0.5f, isWait = true, label = "Wait")
+            updateBorderSlider(SliderHealth.FATAL)
             showNoticePopup("Contact Developer", "$message\n\nPlease contact the developer if this continues.")
         }
     }
@@ -446,14 +453,14 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     override fun onEngineNotice(health: SliderHealth, message: String) {
         runOnUiThread {
             when (health) {
-                SliderHealth.IDLE -> animateLeftSlider(0.22f, isWait = false, label = "Ready")
-                SliderHealth.CONNECTING, SliderHealth.HEALTHY -> animateLeftSlider(1f, isWait = false, label = "Active")
+                SliderHealth.IDLE -> updateBorderSlider(SliderHealth.IDLE)
+                SliderHealth.CONNECTING, SliderHealth.HEALTHY -> updateBorderSlider(SliderHealth.HEALTHY)
                 SliderHealth.WAIT -> {
-                    animateLeftSlider(0.5f, isWait = true, label = "Wait")
+                    updateBorderSlider(SliderHealth.WAIT)
                     showNoticePopup("Wait", message)
                 }
                 SliderHealth.FATAL -> {
-                    animateLeftSlider(0.5f, isWait = true, label = "Wait")
+                    updateBorderSlider(SliderHealth.FATAL)
                     showNoticePopup("Contact Developer", message)
                 }
             }

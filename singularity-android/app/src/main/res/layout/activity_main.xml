@@ -132,6 +132,21 @@
             android:layout_height="1dp"
             android:background="@color/sg_border" />
 
+        <!-- Moving Blue Line Downside of Top Border -->
+        <FrameLayout
+            android:id="@+id/borderSliderTrack"
+            android:layout_width="match_parent"
+            android:layout_height="6dp"
+            android:background="#EFF6FF"
+            android:visibility="gone">
+
+            <View
+                android:id="@+id/borderSliderBar"
+                android:layout_width="72dp"
+                android:layout_height="match_parent"
+                android:background="#3B82F6" />
+        </FrameLayout>
+
         <!-- Main Dynamic Stage -->
         <ScrollView
             android:layout_width="match_parent"
@@ -278,61 +293,17 @@
                     android:gravity="center_horizontal"
                     android:visibility="gone">
 
-                    <!-- 3-Column Row: Fast Slider Left | Big Circle START | Logout Right -->
+                    <!-- 3-Column Row: Empty Left | Big Circle START | Logout Right -->
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="horizontal"
                         android:gravity="center_vertical">
 
-                        <!-- Left Side: Medium Subtle Blue Slider -->
-                        <LinearLayout
+                        <View
                             android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:paddingEnd="10dp"
-                            android:orientation="vertical"
-                            android:gravity="center_horizontal">
-
-                            <FrameLayout
-                                android:id="@+id/leftSliderTrack"
-                                android:layout_width="match_parent"
-                                android:layout_height="18dp"
-                                android:clipChildren="false"
-                                android:clipToPadding="false">
-
-                                <View
-                                    android:layout_width="match_parent"
-                                    android:layout_height="12dp"
-                                    android:layout_gravity="center_vertical"
-                                    android:background="@drawable/bg_slider_track" />
-
-                                <View
-                                    android:id="@+id/leftSliderFill"
-                                    android:layout_width="24dp"
-                                    android:layout_height="12dp"
-                                    android:layout_gravity="center_vertical|start"
-                                    android:background="@drawable/bg_slider_fill_live" />
-
-                                <View
-                                    android:id="@+id/leftSliderThumb"
-                                    android:layout_width="16dp"
-                                    android:layout_height="16dp"
-                                    android:layout_gravity="center_vertical|start"
-                                    android:background="@drawable/dot_slider_blue" />
-                            </FrameLayout>
-
-                            <TextView
-                                android:id="@+id/tvSliderLabel"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
-                                android:maxLines="1"
-                                android:text="Ready"
-                                android:textColor="#3B82F6"
-                                android:textSize="11sp"
-                                android:textStyle="bold" />
-                        </LinearLayout>
+                            android:layout_height="1dp"
+                            android:layout_weight="1" />
 
                         <LinearLayout
                             android:id="@+id/btnCircleStart"

@@ -1,7 +1,7 @@
 {
   "name": "singularity-pc",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Singularity PC — Clean White-Themed Local Trading Terminal",
   "main": "electron/main.cjs",
   "type": "module",

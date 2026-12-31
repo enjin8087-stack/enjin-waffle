@@ -227,6 +227,20 @@ export default function App() {
         </div>
       </header>
 
+      {/* Moving Blue Line Downside of Top Border */}
+      {isAuthenticated && (
+        <div
+          className={`sg-border-slider ${sliderState === 'live' ? 'is-running' : ''} ${sliderState === 'wait' ? 'is-wait' : ''}`}
+          role="progressbar"
+          aria-label={sliderLabel}
+        >
+          <div
+            className="sg-border-slider-bar"
+            style={sliderState === 'wait' ? { width: '50%' } : sliderState === 'idle' ? { width: '18%' } : undefined}
+          />
+        </div>
+      )}
+
       {/* Single Dynamic Stage */}
       <main className="sg-stage">
         {!isAuthenticated ? (
@@ -279,21 +293,9 @@ export default function App() {
           </form>
         ) : (
           <section className="sg-control-shell" aria-label="Singularity Controls">
-            {/* 3-Column Row: Medium Blue Slider Left | Big Circle START Center | Logout Right */}
+            {/* 3-Column Row: Empty Left | Big Circle START Center | Logout Right */}
             <div className="sg-center-row">
-              <div className="sg-left-slider-box">
-                <div className="sg-slider-track" role="progressbar" aria-valuenow={sliderPercent} aria-valuemin={0} aria-valuemax={100}>
-                  <div
-                    className={`sg-slider-fill ${sliderState === 'wait' ? 'is-wait' : ''}`}
-                    style={{ width: `${sliderPercent}%` }}
-                  >
-                    <span className={`sg-slider-thumb ${sliderState === 'wait' ? 'is-wait' : ''}`} />
-                  </div>
-                </div>
-                <span className={`sg-slider-label ${sliderState === 'wait' ? 'is-wait' : ''}`}>
-                  {sliderLabel}
-                </span>
-              </div>
+              <div className="sg-left-empty" aria-hidden="true" />
 
               <div className="sg-circle-wrap">
                 <button
