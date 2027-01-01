@@ -47,6 +47,7 @@ export default function App() {
   const [sliderState, setSliderState] = useState('idle'); // 'idle' | 'live' | 'wait'
   const [sliderLabel, setSliderLabel] = useState('Ready');
   const [bannerNotice, setBannerNotice] = useState('');
+  const [bannerTone, setBannerTone] = useState('info'); // 'info' | 'success'
   const [noticeModal, setNoticeModal] = useState(null); // { title, message } | null
 
   useEffect(() => {
@@ -60,11 +61,17 @@ export default function App() {
             setSliderState('idle');
             setSliderLabel('Ready');
             setBannerNotice('');
+            setBannerTone('info');
           }
         }
         if (event.type === 'CLAIM_SUCCESS') {
           audio.playWin();
-          setBannerNotice('');
+          const amt = Number(event.order?.fiatAmount || 0);
+          const formatted = amt > 0 ? `₹${amt.toLocaleString('en-IN')}` : '';
+          setBannerTone('success');
+          setBannerNotice(formatted ? `Payout accepted • ${formatted}` : 'Payout accepted');
+          if (bannerTimer) clearTimeout(bannerTimer);
+          bannerTimer = setTimeout(() => setBannerNotice(''), 6000);
         }
         if (event.type === 'ENGINE_NOTICE') {
           if (event.health === 'IDLE') {
@@ -77,10 +84,12 @@ export default function App() {
             setSliderLabel('Active');
           } else if (event.health === 'INFO') {
             // Non-blocking notification only: never pause process or lock slider
+            setBannerTone('info');
             setBannerNotice(event.message || 'Payout not accepted — continuing.');
             if (bannerTimer) clearTimeout(bannerTimer);
             bannerTimer = setTimeout(() => setBannerNotice(''), 4000);
           } else if (event.health === 'WAIT') {
+            setBannerTone('info');
             setBannerNotice(event.message || 'Refreshing connection...');
             if (bannerTimer) clearTimeout(bannerTimer);
             bannerTimer = setTimeout(() => setBannerNotice(''), 4000);
@@ -416,7 +425,7 @@ export default function App() {
               )}
 
               {bannerNotice && (
-                <div className="sg-inline-notice" role="status" aria-live="polite">
+                <div className={`sg-inline-notice ${bannerTone === 'success' ? 'is-success' : ''}`} role="status" aria-live="polite">
                   {bannerNotice}
                 </div>
               )}

@@ -861,6 +861,9 @@ export class SingularityEngine {
         maxAmount: this.maxAmount,
         minutePaceCooldownEnabled: this.minutePaceCooldownEnabled,
         humanJitterEnabled: this.humanJitterEnabled,
+        claimsToday: this.claimsToday,
+        sessionWinsCount: this.sessionWinsCount,
+        totalFiatClaimed: this.totalFiatClaimed,
         savedAt: new Date().toISOString()
       };
       fs.writeFileSync(this.sessionFile, JSON.stringify(data, null, 2), 'utf8');
@@ -908,6 +911,9 @@ export class SingularityEngine {
       this.token = savedToken;
       this.cookies = data.cookies || null;
       this.tokenExpiry = Number(data.tokenExpiry) || extractTokenExpiryMs(savedToken);
+      this.claimsToday = Number(data.claimsToday || 0);
+      this.sessionWinsCount = Number(data.sessionWinsCount || 0);
+      this.totalFiatClaimed = Number(data.totalFiatClaimed || 0);
       this.isPaused = true;
 
       this.log('AUTH', `Restored persisted session for ${this.username || 'Trader'}`);
@@ -1009,7 +1015,10 @@ export class SingularityEngine {
     this.isPaused = false;
     this.engineEpoch += 1;
     this.consecutiveErrors = 0;
-    this.sessionWinsCount = 0;
+    if (this.maxSessionWins > 0 && this.sessionWinsCount >= this.maxSessionWins) {
+      this.sessionWinsCount = 0;
+      this.saveSessionToDisk();
+    }
     const wsUp = this.isWsHealthy();
     this.log('ENGINE', `START armed (Epoch ${this.engineEpoch}, Filter ₹${this.minAmount}–${this.maxAmount || 'Unlimited'})`);
     this.lastReflexMs = this.generateReflexDelay();
@@ -1819,6 +1828,7 @@ export class SingularityEngine {
         this.pauseEngine(`AUTO_STOP_${this.maxSessionWins}_WINS`);
       }
 
+      this.saveSessionToDisk();
       this.log('CLAIM', `WON ${orderId.slice(0, 8)} (₹${fiatAmount}) in ${latency}ms${wasQuarantined ? ' [post-stop]' : ''}`);
       this.broadcastSse({
         type: 'CLAIM_SUCCESS',
@@ -2055,6 +2065,7 @@ export class SingularityEngine {
         this.claimsToday = 0;
         this.sessionWinsCount = 0;
         this.totalFiatClaimed = 0;
+        this.saveSessionToDisk();
         this.broadcastSnapshot();
         return this.sendJson(res, 200, { ok: true, status: this.getStatusSnapshot() });
       }

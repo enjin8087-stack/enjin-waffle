@@ -369,6 +369,7 @@ test('Session persists across stopServer/restart and clears ONLY on explicit log
   try {
     await engine1.activateSession(jwt, 'sid=abc');
     engine1.updateFilter({ minAmount: 15000, maxAmount: 65000, minutePaceCooldownEnabled: false });
+    engine1.handleClaimResponse('ord-persist-win', 25000, 200, '{}', 12, false);
     assert.ok(fs.existsSync(sessionFile));
   } finally {
     await engine1.stopServer();
@@ -389,6 +390,8 @@ test('Session persists across stopServer/restart and clears ONLY on explicit log
     assert.equal(snap.minAmount, 15000);
     assert.equal(snap.maxAmount, 65000);
     assert.equal(snap.minutePaceCooldownEnabled, false);
+    assert.equal(snap.sessionWinsCount, 1);
+    assert.equal(snap.claimsToday, 1);
 
     // Explicit logout MUST clear session file
     engine2.logout();
@@ -835,7 +838,9 @@ test('Close-order bursts queue with spacing delay, deduplicate via queuedSpacing
     assert.equal(engine.pendingJitterTimers.size, 2); // Deduplicated ord-burst0002
 
     // Wait for B (after ~105ms) and C (re-queued for ~105ms later) to drain cleanly
-    await new Promise((r) => setTimeout(r, 270));
+    for (let i = 0; i < 20 && sentPaths.length < 3; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
     assert.equal(sentPaths.length, 3);
     assert.equal(engine.queuedSpacingIds.size, 0);
     engine.inFlight.clear();

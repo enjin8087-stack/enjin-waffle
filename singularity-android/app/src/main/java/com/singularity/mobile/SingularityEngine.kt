@@ -445,10 +445,25 @@ class SingularityEngine(
             putLong("minAmount", minAmount)
             putLong("maxAmount", maxAmount)
             putBoolean("minutePaceCooldownEnabled", minutePaceCooldownEnabled)
+            putInt("claimsToday", claimsToday.get())
+            putInt("sessionWinsCount", sessionWinsCount.get())
+            putDouble("totalFiatClaimed", totalFiatClaimed)
             if (wasRunning != null) {
                 putBoolean("wasRunning", wasRunning)
             }
             apply()
+        }
+    }
+
+    private fun SharedPreferences.Editor.putDouble(key: String, value: Double) {
+        putLong(key, java.lang.Double.doubleToRawLongBits(value))
+    }
+
+    private fun SharedPreferences.getDoubleCompat(key: String, defaultVal: Double = 0.0): Double {
+        return if (contains(key)) {
+            java.lang.Double.longBitsToDouble(getLong(key, java.lang.Double.doubleToRawLongBits(defaultVal)))
+        } else {
+            defaultVal
         }
     }
 
@@ -480,6 +495,9 @@ class SingularityEngine(
         minAmount = mn
         maxAmount = mx
         minutePaceCooldownEnabled = sp.getBoolean("minutePaceCooldownEnabled", true)
+        claimsToday.set(sp.getInt("claimsToday", 0))
+        sessionWinsCount.set(sp.getInt("sessionWinsCount", 0))
+        totalFiatClaimed = sp.getDoubleCompat("totalFiatClaimed", 0.0)
 
         token = savedToken
         isPaused.set(true)
@@ -503,7 +521,9 @@ class SingularityEngine(
         isPaused.set(false)
         engineEpoch.incrementAndGet()
         consecutiveErrors.set(0)
-        sessionWinsCount.set(0)
+        if (sessionWinsCount.get() >= SingularityConfig.MAX_SESSION_WINS) {
+            sessionWinsCount.set(0)
+        }
         generateReflexDelayMs()
         persistSession(wasRunning = true)
         warmHttp2ConnectionAsync()
@@ -549,6 +569,7 @@ class SingularityEngine(
         claimsToday.set(0)
         sessionWinsCount.set(0)
         totalFiatClaimed = 0.0
+        persistSession()
         notifySnapshot()
         return getStatusSnapshot()
     }
@@ -1415,6 +1436,7 @@ class SingularityEngine(
                 stopEngine()
             }
 
+            persistSession()
             listener?.onWin(orderId, fiatAmount, latencyMs)
             notifySnapshot()
             return

@@ -254,10 +254,19 @@ class SingularitySafetyTest {
 
             assertEquals(1_800_000L, SingularityEngine.PROCESSING_SLOT_TTL_MS)
 
-            // 200/201 wins populate activeProcessingDeadlines and cap at 3/3
+            // 200/201 wins populate activeProcessingDeadlines and cap at 3/3; also verify win count persistence
             engine.handleClaimHttpResponse("order-ttl-001", 20000.0, 200, "{}", 5L, false)
+            assertEquals(1, engine.getStatusSnapshot().sessionWinsCount)
+            engine.stopEngine()
+            engine.startEngine()
+            assertEquals(1, engine.getStatusSnapshot().sessionWinsCount)
+
             engine.handleClaimHttpResponse("order-ttl-002", 20000.0, 201, "{}", 5L, false)
             engine.handleClaimHttpResponse("order-ttl-003", 20000.0, 200, "{}", 5L, false)
+            assertEquals(3, engine.getStatusSnapshot().sessionWinsCount)
+            assertTrue(engine.isPaused.get())
+            engine.startEngine()
+            assertEquals(0, engine.getStatusSnapshot().sessionWinsCount)
             assertEquals(3, engine.getStatusSnapshot().activeProcessingCount)
             assertEquals(3, engine.activeProcessingDeadlines.size)
             assertFalse(engine.dispatchClaim("order-ttl-004", 20000.0, engine.engineEpoch.get()))

@@ -607,6 +607,12 @@ body,
   text-align: center;
 }
 
+.sg-inline-notice.is-success {
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+  color: #047857;
+}
+
 .sg-custom-form {
   display: flex;
   align-items: center;

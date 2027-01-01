@@ -412,11 +412,18 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         tvNoticeBanner.visibility = View.GONE
     }
 
-    private fun showInlineNotice(msg: String) {
+    private fun showInlineNotice(msg: String, isSuccess: Boolean = false) {
         tvNoticeBanner.text = msg
+        if (isSuccess) {
+            tvNoticeBanner.setBackgroundResource(R.drawable.bg_status_live)
+            tvNoticeBanner.setTextColor(ContextCompat.getColor(this, R.color.sg_live_text))
+        } else {
+            tvNoticeBanner.setBackgroundResource(R.drawable.bg_status_standby)
+            tvNoticeBanner.setTextColor(ContextCompat.getColor(this, R.color.sg_warn_text))
+        }
         tvNoticeBanner.visibility = View.VISIBLE
         tvNoticeBanner.removeCallbacks(hideNoticeBannerRunnable)
-        tvNoticeBanner.postDelayed(hideNoticeBannerRunnable, 4000L)
+        tvNoticeBanner.postDelayed(hideNoticeBannerRunnable, if (isSuccess) 6000L else 4000L)
     }
 
     private fun renderSnapshot(snapshot: SingularityStatusSnapshot) {
@@ -545,7 +552,11 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     }
 
     override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {
-        // Sound & notification handled at SingularityRuntime so background/screen-off wins still alert.
+        // Sound & notification handled at SingularityRuntime; also show clear in-app confirmation banner.
+        runOnUiThread {
+            val formatted = java.text.NumberFormat.getNumberInstance(java.util.Locale("en", "IN")).format(fiatAmount.toLong())
+            showInlineNotice("Payout accepted • ₹$formatted (${latencyMs}ms)", isSuccess = true)
+        }
     }
 
     override fun onAuthExpired(message: String) {
