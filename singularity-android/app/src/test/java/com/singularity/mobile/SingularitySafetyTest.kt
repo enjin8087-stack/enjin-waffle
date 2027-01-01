@@ -511,8 +511,9 @@ class SingularitySafetyTest {
 
         val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:$port", renderUrl = "")
         try {
-            assertEquals(15L, SingularityEngine.H2_PING_INTERVAL_SEC)
+            assertEquals(12L, SingularityEngine.H2_PING_INTERVAL_SEC)
             assertEquals(20L, SingularityEngine.TRANSPORT_MAINT_INTERVAL_SEC)
+            assertEquals(90L, SingularityEngine.CLAIM_POOL_KEEPALIVE_SEC)
 
             // 1. Expiring DNS cache refreshes proactively without throwing
             val dnsCalls = AtomicInteger(0)

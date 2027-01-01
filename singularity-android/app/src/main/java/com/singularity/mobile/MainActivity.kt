@@ -108,8 +108,8 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             loadingOverlay.visibility = View.GONE
             renderSnapshot(initialSnap)
             SingularityRuntime.syncBackgroundService(this, initialSnap)
-        } else if (!SingularityRuntime.hasCheckedUpdatesThisProcess) {
-            SingularityRuntime.hasCheckedUpdatesThisProcess = true
+        } else if (SingularityRuntime.shouldCheckUpdates()) {
+            SingularityRuntime.lastUpdateCheckMs = System.currentTimeMillis()
             runStartupUpdateCheck()
         } else {
             loadingOverlay.visibility = View.GONE

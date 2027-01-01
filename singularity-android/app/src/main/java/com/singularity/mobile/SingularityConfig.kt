@@ -39,6 +39,5 @@ object SingularityConfig {
         return "Mozilla/5.0 (Linux; Android $androidVer; $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
     }
 
-    val BROWSER_UA: String
-        get() = buildAndroidMobileUserAgent()
+    val BROWSER_UA: String by lazy { buildAndroidMobileUserAgent() }
 }

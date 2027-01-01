@@ -95,7 +95,12 @@ test('SingularityEngine relays ONLY token/account to Render and handles full PC 
     assert.equal(loginData.snapshot.isPaused, true);
 
     // Wait briefly for non-blocking Render relay + startup keepalive ping
-    await new Promise((r) => setTimeout(r, 80));
+    for (let i = 0; i < 40; i += 1) {
+      if (renderRequests.some((r) => r.url === '/token') && renderRequests.some((r) => r.url === '/ping')) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
     const tokenReqs = renderRequests.filter((r) => r.url === '/token');
     const pingReqs = renderRequests.filter((r) => r.url === '/ping');
     assert.equal(tokenReqs.length, 1);

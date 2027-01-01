@@ -23,7 +23,11 @@ object SingularityRuntime : SingularityEngine.Listener {
         private set
 
     @Volatile
-    var hasCheckedUpdatesThisProcess: Boolean = false
+    var lastUpdateCheckMs: Long = 0L
+
+    fun shouldCheckUpdates(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return lastUpdateCheckMs == 0L || (nowMs - lastUpdateCheckMs) >= 120_000L
+    }
 
     fun initAppContext(context: Context) {
         if (appContext == null) {

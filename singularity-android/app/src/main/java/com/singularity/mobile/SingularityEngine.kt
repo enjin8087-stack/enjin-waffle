@@ -5,7 +5,10 @@ import android.content.SharedPreferences
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.ConnectionSpec
 import okhttp3.Dispatcher
+import okhttp3.EventListener
+import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -18,6 +21,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.time.Instant
@@ -95,8 +100,9 @@ class SingularityEngine(
         const val PROCESSING_SLOT_TTL_MS = 1_800_000L
         const val WS_STALE_THRESHOLD_MS = 25_000L
         const val WS_HEALTH_CHECK_INTERVAL_SEC = 10L
-        const val H2_PING_INTERVAL_SEC = 15L
+        const val H2_PING_INTERVAL_SEC = 12L
         const val TRANSPORT_MAINT_INTERVAL_SEC = 20L
+        const val CLAIM_POOL_KEEPALIVE_SEC = 90L
         const val SNAPSHOT_DEBOUNCE_MS = 30_000L
     }
 
@@ -109,9 +115,6 @@ class SingularityEngine(
             } catch (_: Exception) {}
             try {
                 socket.setKeepAlive(true)
-            } catch (_: Exception) {}
-            try {
-                socket.trafficClass = 0x10
             } catch (_: Exception) {}
             return socket
         }
@@ -139,6 +142,44 @@ class SingularityEngine(
     private val claimJsonMediaType = "application/json".toMediaType()
     private val emptyJsonBytes = "{}".toByteArray(StandardCharsets.UTF_8)
     private val emptyJsonBody = emptyJsonBytes.toRequestBody(claimJsonMediaType)
+    private val staticClaimHeaders: Headers = Headers.Builder()
+        .add("Accept", "application/json, text/plain, */*")
+        .add("Accept-Language", "en-US,en;q=0.9")
+        .add("Origin", targetOrigin)
+        .add("Referer", "$targetOrigin/pwa/app/buy")
+        .add("User-Agent", SingularityConfig.BROWSER_UA)
+        .add("sec-ch-ua", SingularityConfig.SEC_CH_UA)
+        .add("sec-ch-ua-mobile", "?1")
+        .add("sec-ch-ua-platform", "\"Android\"")
+        .add("sec-fetch-dest", "empty")
+        .add("sec-fetch-mode", "cors")
+        .add("sec-fetch-site", "same-origin")
+        .add("priority", "u=1, i")
+        .build()
+    internal val lastClaimConnectMs = AtomicLong(0L)
+
+    private val claimEventListenerFactory = EventListener.Factory {
+        object : EventListener() {
+            private var connectStartNs = 0L
+
+            override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                connectStartNs = System.nanoTime()
+            }
+
+            override fun connectEnd(
+                call: Call,
+                inetSocketAddress: InetSocketAddress,
+                proxy: Proxy,
+                protocol: Protocol?
+            ) {
+                if (connectStartNs > 0L) {
+                    val elapsedMs = ((System.nanoTime() - connectStartNs) / 1_000_000L).coerceAtLeast(0L)
+                    lastClaimConnectMs.set(elapsedMs)
+                }
+            }
+        }
+    }
+
     internal val dnsCache = CachedDohDns(ttlMs = SingularityConfig.DNS_CACHE_TTL_MS)
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -151,7 +192,7 @@ class SingularityEngine(
         .pingInterval(28, TimeUnit.SECONDS)
         .build()
 
-    internal val claimPool = ConnectionPool(3, 10, TimeUnit.MINUTES)
+    internal val claimPool = ConnectionPool(2, CLAIM_POOL_KEEPALIVE_SEC, TimeUnit.SECONDS)
 
     private val claimDispatcher: Dispatcher = Dispatcher(
         Executors.newCachedThreadPool { r ->
@@ -169,8 +210,11 @@ class SingularityEngine(
         .dns(dnsCache)
         .dispatcher(claimDispatcher)
         .socketFactory(LowDelaySocketFactory())
+        .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .connectionPool(claimPool)
+        .eventListenerFactory(claimEventListenerFactory)
+        .retryOnConnectionFailure(true)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(SingularityConfig.CLAIM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .writeTimeout(SingularityConfig.CLAIM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -473,6 +517,7 @@ class SingularityEngine(
         scheduleTokenRenewal()
         initWebSockets()
         warmHttp2ConnectionAsync()
+        startTransportMaintenance()
         val snap = getStatusSnapshot()
         notifySnapshot()
         return LoginResult(true, snapshot = snap)
@@ -1363,20 +1408,9 @@ class SingularityEngine(
         val reqPath = "/api/trade-api/trader-cabinet-pwa/payouts/$orderId/accept"
         val reqBuilder = Request.Builder()
             .url("$targetOrigin$reqPath")
-            .post(emptyJsonBody)
+            .headers(staticClaimHeaders)
             .header("Authorization", "Bearer $tok")
-            .header("Accept", "application/json, text/plain, */*")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Origin", targetOrigin)
-            .header("Referer", "$targetOrigin/pwa/app/buy")
-            .header("User-Agent", SingularityConfig.BROWSER_UA)
-            .header("sec-ch-ua", SingularityConfig.SEC_CH_UA)
-            .header("sec-ch-ua-mobile", "?1")
-            .header("sec-ch-ua-platform", "\"Android\"")
-            .header("sec-fetch-dest", "empty")
-            .header("sec-fetch-mode", "cors")
-            .header("sec-fetch-site", "same-origin")
-            .header("priority", "u=1, i")
+            .post(emptyJsonBody)
         cookies?.let { reqBuilder.header("Cookie", it) }
         return reqBuilder.build()
     }
