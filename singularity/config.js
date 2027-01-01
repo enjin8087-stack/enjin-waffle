@@ -22,17 +22,17 @@ export const SINGULARITY_CONFIG = {
   maxProcessingCap: 3,
   maxSessionWins: 3,
   maxDebounceAttempts: 1,
-  reprobeDelayMs: 120,
-  reprobeJitterMaxMs: 45,
+  reprobeDelayMs: 145,
+  reprobeJitterMaxMs: 16,
   minutePaceCooldownEnabled: true,
   minutePaceDurationMs: 60000,
-  humanJitterEnabled: true, // Anti-collision Gaussian reflex delay (18-55ms)
-  jitterMinMs: 18,
-  jitterMaxMs: 55,
+  humanJitterEnabled: true, // Anti-collision Gaussian reflex delay (15-45ms)
+  jitterMinMs: 15,
+  jitterMaxMs: 45,
   dualWebSocketEnabled: false, // Single primary WS cuts server socket load by 50%
-  h2PoolSize: 1, // Single multiplexed HTTP/2 connection per PC
-  minClaimSpacingMs: 250,
-  maxClaimsPerMinute: 12,
+  h2PoolSize: 2, // Warm dual multiplexed HTTP/2 pool per PC
+  minClaimSpacingMs: 100,
+  maxClaimsPerMinute: 45,
   rateLimitCooldownMs: 30000,
   serverBackoffMs: 20000,
   dnsCacheTtlMs: 300000

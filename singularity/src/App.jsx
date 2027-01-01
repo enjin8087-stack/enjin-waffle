@@ -14,8 +14,8 @@ const DEFAULT_STATUS = {
   minutePaceActive: false,
   minutePaceRemainingSec: 0,
   humanJitterEnabled: true,
-  jitterMinMs: 18,
-  jitterMaxMs: 55,
+  jitterMinMs: 15,
+  jitterMaxMs: 45,
   currentReflexMs: 0,
   restPollRate: 0,
   claimsToday: 0,
@@ -325,10 +325,10 @@ export default function App() {
                   <span className="sg-rate-label">POLL RATE</span>
                   <div className="sg-rate-value">
                     <span className={`sg-rate-dot ${isRunning ? 'is-running' : ''}`} />
-                    <span>{isRunning ? `${status.currentReflexMs || status.jitterMinMs || 18} ms` : 'Standby'}</span>
+                    <span>{isRunning ? `${status.currentReflexMs || status.jitterMinMs || 15} ms` : 'Standby'}</span>
                   </div>
                   <span className="sg-rate-sub">
-                    {status.restPollRate ?? 0}/s REST · {status.jitterMinMs ?? 18}–{status.jitterMaxMs ?? 55}ms
+                    {status.restPollRate ?? 0}/s REST · {status.jitterMinMs ?? 15}–{status.jitterMaxMs ?? 45}ms
                   </span>
                 </div>
               </div>

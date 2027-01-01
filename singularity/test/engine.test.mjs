@@ -12,7 +12,9 @@ import {
   normalizeFilterBounds,
   decodeJwtPayload,
   isForbiddenExchangePath,
-  selectStableDesktopUserAgent
+  selectStableDesktopUserAgent,
+  buildSecChUaHeaders,
+  parseSetCookieHeader
 } from '../engine/singularity-engine.mjs';
 
 const require = createRequire(import.meta.url);
@@ -244,17 +246,19 @@ test('Singularity OTA updater downloads, verifies SHA-256, and stages newer app 
   }
 });
 
-test('Anti-collision defaults: single WS, single H2, stochastic jitter, stable UAs, and forbidden-path guard', () => {
+test('Anti-collision defaults: single WS, dual H2, 15-45ms reflex jitter, 100ms spacing, 45/min cap, stable UAs, and forbidden-path guard', () => {
   const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null });
   assert.equal(engine.dualWebSocketEnabled, false);
-  assert.equal(engine.h2PoolSize, 1);
+  assert.equal(engine.h2PoolSize, 2);
   assert.equal(engine.humanJitterEnabled, true);
-  assert.ok(engine.minClaimSpacingMs >= 250);
-  assert.ok(engine.maxClaimsPerMinute <= 12);
+  assert.equal(engine.minClaimSpacingMs, 100);
+  assert.equal(engine.maxClaimsPerMinute, 45);
+  assert.equal(engine.reprobeDelayMs, 145);
+  assert.equal(engine.reprobeJitterMaxMs, 16);
 
   for (let i = 0; i < 30; i += 1) {
     const delay = engine.generateReflexDelay();
-    assert.ok(delay >= 18 && delay <= 55, `Expected jitter in [18, 55], got ${delay}`);
+    assert.ok(delay >= 15 && delay <= 45, `Expected jitter in [15, 45], got ${delay}`);
   }
 
   // Distinct machine seeds naturally get distributed realistic desktop UAs
@@ -393,4 +397,220 @@ test('Session persists across stopServer/restart and clears ONLY on explicit log
     await engine2.stopServer();
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('WS parser handles escaped JSON data, JSON ping, PROCESSING transitions, settlements, and taken events', () => {
+  const engine = new SingularityEngine({
+    port: 0,
+    renderUrl: '',
+    sessionFile: null,
+    humanJitterEnabled: false,
+    jitterMinMs: 0,
+    jitterMaxMs: 0
+  });
+  engine.token = makeFakeJwt('ws_parser_user');
+  engine.isPaused = false;
+  engine.minAmount = 1000;
+  engine.maxAmount = 100000;
+
+  const dispatched = [];
+  engine.dispatchClaimSingleBuffer = (orderId, fiatAmount) => {
+    dispatched.push({ orderId, fiatAmount });
+    return true;
+  };
+
+  // 1. JSON ping heartbeat updates wsLastMessage without dispatching
+  engine.wsLastMessage = 0;
+  engine.processWebSocketNotification(JSON.stringify({ type: 'ping', userId: '846b1baf-test' }), 'A');
+  assert.ok(engine.wsLastMessage > 0);
+  assert.equal(dispatched.length, 0);
+
+  // 2. Live escaped JSON PAYOUT NEW frame
+  const newOrderFrame = JSON.stringify({
+    type: 'PAYOUT',
+    data: JSON.stringify({
+      payout: {
+        id: '60ea48b4-dcad-44a6-920c-2f9b62c5abea',
+        status: 'NEW',
+        buyAmount: 4038,
+        fiatAmount: 4038
+      }
+    })
+  });
+  engine.processWebSocketNotification(newOrderFrame, 'A');
+  assert.deepEqual(dispatched, [{ orderId: '60ea48b4-dcad-44a6-920c-2f9b62c5abea', fiatAmount: 4038 }]);
+  engine.claimedIds.add('60ea48b4-dcad-44a6-920c-2f9b62c5abea');
+
+  // 3. Live status=PROCESSING frame must NOT dispatch and must NOT decrement activeProcessingCount
+  engine.activeProcessingCount = 2;
+  const processingFrame = JSON.stringify({
+    type: 'PAYOUT',
+    data: JSON.stringify({
+      reason: null,
+      status: 'PROCESSING',
+      payoutId: '60ea48b4-dcad-44a6-920c-2f9b62c5abea',
+      deadlineSeconds: 1800,
+      fiatAmount: 4038
+    })
+  });
+  engine.processWebSocketNotification(processingFrame, 'A');
+  assert.equal(dispatched.length, 1);
+  assert.equal(engine.activeProcessingCount, 2);
+
+  // 4. Settlement status=COMPLETED decrements activeProcessingCount without dispatching
+  const completedFrame = JSON.stringify({
+    type: 'PAYOUT',
+    data: JSON.stringify({
+      status: 'COMPLETED',
+      payoutId: '60ea48b4-dcad-44a6-920c-2f9b62c5abea',
+      fiatAmount: 4038
+    })
+  });
+  engine.processWebSocketNotification(completedFrame, 'A');
+  assert.equal(engine.activeProcessingCount, 1);
+  assert.equal(dispatched.length, 1);
+
+  // 5. PAYOUT_LIMIT_CHANGED is ignored
+  engine.processWebSocketNotification(JSON.stringify({
+    type: 'PAYOUT_LIMIT_CHANGED',
+    data: JSON.stringify({ limit: 4000, current: 1041.15 })
+  }), 'A');
+  assert.equal(dispatched.length, 1);
+
+  // 6. PAYOUT_ACCEPTED_BY_ANOTHER_TRADER marks failedIds & pivots even if fiatAmount is present
+  engine.recentOrders.set('ord-backup001', { id: 'ord-backup001', fiatAmount: 15000, timestamp: Date.now() });
+  const takenFrame = JSON.stringify({
+    type: 'PAYOUT_ACCEPTED_BY_ANOTHER_TRADER',
+    data: JSON.stringify({
+      payout: null,
+      status: 'PROCESSING',
+      payoutId: 'ord-taken9999',
+      fiatAmount: 15000
+    })
+  });
+  engine.processWebSocketNotification(takenFrame, 'A');
+  assert.ok(engine.failedIds.has('ord-taken9999'));
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].orderId, 'ord-backup001');
+
+  // 7. JSON fallback with "NEW" and no "payout"/"order" keyword + Buffer input
+  const genericNewFrame = Buffer.from(JSON.stringify({
+    type: 'EVENT',
+    status: 'NEW',
+    id: 'ord-generic01',
+    amount: 22000
+  }), 'utf8');
+  engine.processWebSocketNotification(genericNewFrame, 'A');
+  assert.equal(dispatched.length, 3);
+  assert.equal(dispatched[2].orderId, 'ord-generic01');
+  assert.equal(dispatched[2].fiatAmount, 22000);
+});
+
+test('Reprobe (145-160ms) and pivotToNextOrder are never dropped by minClaimSpacingMs and respect failedIds expiry', async () => {
+  const engine = new SingularityEngine({
+    port: 0,
+    renderUrl: '',
+    sessionFile: null,
+    reprobeDelayMs: 145,
+    reprobeJitterMaxMs: 1,
+    minClaimSpacingMs: 100
+  });
+  const capturedRequests = [];
+  engine.h2Pool = [{
+    destroyed: false,
+    closed: false,
+    request: (headers) => {
+      capturedRequests.push(headers);
+      const handlers = {};
+      return {
+        setTimeout: () => {},
+        end: () => {},
+        on: (ev, cb) => { handlers[ev] = cb; }
+      };
+    }
+  }];
+  engine.token = makeFakeJwt('timing_user');
+  engine.cookies = 'sid=clean123';
+  engine.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
+  engine.isPaused = false;
+
+  // Initial dispatch succeeds and stamps Chrome 133 Client Hints + Fetch Metadata + priority + cookie
+  assert.equal(engine.dispatchClaimSingleBuffer('ord-reprobe01', 25000, engine.engineEpoch), true);
+  assert.equal(capturedRequests.length, 1);
+  assert.equal(capturedRequests[0]['sec-ch-ua'], '"Google Chrome";v="133", "Chromium";v="133", "Not_A Brand";v="24"');
+  assert.equal(capturedRequests[0]['sec-ch-ua-mobile'], '?0');
+  assert.equal(capturedRequests[0]['sec-ch-ua-platform'], '"Windows"');
+  assert.equal(capturedRequests[0]['sec-fetch-dest'], 'empty');
+  assert.equal(capturedRequests[0]['sec-fetch-mode'], 'cors');
+  assert.equal(capturedRequests[0]['sec-fetch-site'], 'same-origin');
+  assert.equal(capturedRequests[0].priority, 'u=1, i');
+  assert.equal(capturedRequests[0].cookie, 'sid=clean123');
+  engine.inFlight.clear();
+
+  // Simulate immediate 429 ERROR_DEBOUNCE (lastClaimDispatchTime is < 100ms ago)
+  engine.handleClaimResponse('ord-reprobe01', 25000, 429, JSON.stringify({ error: 'ERROR_DEBOUNCE' }), 25, false);
+  assert.equal(engine.debounceAttempts.get('ord-reprobe01'), 1);
+
+  // Even if lastClaimDispatchTime is refreshed just before reprobe fires, bypassSpacing ensures reprobe is NOT dropped
+  engine.lastClaimDispatchTime = Date.now();
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(capturedRequests.length, 2);
+  engine.inFlight.clear();
+
+  // 2nd ERROR_DEBOUNCE does NOT reprobe again (strictly max 1 attempt)
+  engine.handleClaimResponse('ord-reprobe01', 25000, 429, JSON.stringify({ error: 'ERROR_DEBOUNCE' }), 25, false);
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(capturedRequests.length, 2);
+
+  // pivotToNextOrder skips active failedIds, dispatches expired failedIds, and is not dropped by minClaimSpacingMs
+  engine.recentOrders.set('ord-activefail', { id: 'ord-activefail', fiatAmount: 25000, timestamp: Date.now() });
+  engine.failedIds.set('ord-activefail', Date.now() + 10000);
+  engine.recentOrders.set('ord-expiredfail', { id: 'ord-expiredfail', fiatAmount: 25000, timestamp: Date.now() });
+  engine.failedIds.set('ord-expiredfail', Date.now() - 10);
+  engine.lastClaimDispatchTime = Date.now();
+  engine.pivotToNextOrder('ord-reprobe01');
+  assert.equal(capturedRequests.length, 3);
+  assert.match(capturedRequests[2][':path'], /ord-expiredfail\/accept$/);
+});
+
+test('parseSetCookieHeader strips cookie attributes and auth pauses only after 4 consecutive failures', () => {
+  const headers = {
+    getSetCookie: () => [
+      'JSESSIONID=abc123; Path=/; HttpOnly; Secure; SameSite=Lax',
+      'cf_clearance=xyz987; Expires=Fri, 01 Jan 2027 12:00:00 GMT; Path=/; HttpOnly'
+    ]
+  };
+  assert.equal(parseSetCookieHeader(headers), 'JSESSIONID=abc123; cf_clearance=xyz987');
+
+  const fallbackHeaders = {
+    get: () => 'sid=one111; Expires=Fri, 01 Jan 2027 12:00:00 GMT; Path=/, csrf=two222; HttpOnly'
+  };
+  assert.equal(parseSetCookieHeader(fallbackHeaders), 'sid=one111; csrf=two222');
+
+  assert.equal(buildSecChUaHeaders('Chrome/131.0.0.0')['sec-ch-ua'], '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"');
+
+  const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null });
+  engine.token = makeFakeJwt('token_only_user');
+  engine.isPaused = false;
+
+  // 424 ERROR_PAYOUT_ALREADY_PROCESSED with message: null stays active and non-blocking
+  engine.handleClaimResponse('ord-424test01', 5000, 424, JSON.stringify({
+    status: 424,
+    statusName: 'FAILED_DEPENDENCY',
+    error: 'ERROR_PAYOUT_ALREADY_PROCESSED',
+    message: null,
+    payload: {}
+  }), 411, false);
+  assert.equal(engine.isPaused, false);
+  assert.equal(engine.consecutiveErrors, 0);
+
+  // Token-only 401/403 must NOT pause on errors 1..3, and MUST pause on 4th consecutive failure
+  for (let i = 1; i <= 3; i += 1) {
+    engine.handleClaimResponse(`ord-auth000${i}`, 25000, 401, JSON.stringify({ error: 'unauthorized' }), 15, false);
+    assert.equal(engine.isPaused, false);
+    assert.equal(engine.consecutiveErrors, i);
+  }
+  engine.handleClaimResponse('ord-auth0004', 25000, 401, JSON.stringify({ error: 'unauthorized' }), 15, false);
+  assert.equal(engine.isPaused, true);
+  assert.equal(engine.consecutiveErrors, 4);
 });

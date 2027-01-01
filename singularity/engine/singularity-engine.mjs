@@ -176,6 +176,75 @@ export class CachedDnsResolver {
 
 const BROWSER_UA = selectStableDesktopUserAgent();
 
+const H2_TLS_CIPHERS =
+  'TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:' +
+  'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:' +
+  'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384';
+
+const SETTLED_PAYOUT_STATUSES = new Set([
+  'CONFIRMED', 'COMPLETED', 'CANCELLED', 'CANCELED',
+  'REJECTED', 'PAID', 'EXPIRED', 'FAILED', 'CLOSED'
+]);
+
+const NON_NEW_WS_MARKERS = [
+  'PAYOUT_ACCEPTED_BY_ANOTHER_TRADER',
+  'PAYOUT_LIMIT_CHANGED',
+  'PAYOUT_STATUS_CHANGED',
+  'PAYOUT_CONFIRMED',
+  'PAYOUT_COMPLETED',
+  'PAYOUT_CANCELLED',
+  'PAYOUT_REJECTED',
+  'PAYOUT_PAID',
+  'PROCESSING',
+  'CONFIRMED',
+  'COMPLETED',
+  'CANCELLED',
+  'CANCELED',
+  'REJECTED',
+  'EXPIRED',
+  'CLOSED'
+];
+
+export function buildSecChUaHeaders(userAgent) {
+  const match = String(userAgent || '').match(/Chrome\/(\d+)/);
+  const major = match ? match[1] : '131';
+  return {
+    'sec-ch-ua': `"Google Chrome";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+    'sec-fetch-dest': 'empty',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-site': 'same-origin'
+  };
+}
+
+export function parseSetCookieHeader(headers) {
+  if (!headers) return null;
+  let rawCookies = [];
+  if (typeof headers.getSetCookie === 'function') {
+    rawCookies = headers.getSetCookie();
+  } else {
+    const sc = typeof headers.get === 'function' ? headers.get('set-cookie') : headers['set-cookie'];
+    if (Array.isArray(sc)) {
+      rawCookies = sc;
+    } else if (typeof sc === 'string' && sc.trim()) {
+      rawCookies = sc.split(/,\s*(?=[^;,\s]+=)/);
+    }
+  }
+  const pairs = [];
+  const seen = new Set();
+  for (const entry of rawCookies) {
+    const first = String(entry || '').split(';')[0].trim();
+    const eqIdx = first.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = first.slice(0, eqIdx).trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    pairs.push(first);
+  }
+  return pairs.length > 0 ? pairs.join('; ') : null;
+}
+
 export function buildRelayUrl(baseUrl, endpoint = '/token') {
   const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!cleanBase) return null;
@@ -351,8 +420,8 @@ export class SingularityEngine {
     this.maxProcessingCap = SINGULARITY_CONFIG.maxProcessingCap;
     this.maxSessionWins = SINGULARITY_CONFIG.maxSessionWins;
     this.maxDebounceAttempts = SINGULARITY_CONFIG.maxDebounceAttempts;
-    this.reprobeDelayMs = SINGULARITY_CONFIG.reprobeDelayMs;
-    this.reprobeJitterMaxMs = SINGULARITY_CONFIG.reprobeJitterMaxMs || 45;
+    this.reprobeDelayMs = Number(options.reprobeDelayMs ?? SINGULARITY_CONFIG.reprobeDelayMs ?? 145);
+    this.reprobeJitterMaxMs = Number(options.reprobeJitterMaxMs ?? SINGULARITY_CONFIG.reprobeJitterMaxMs ?? 16);
     this.minutePaceCooldownEnabled = SINGULARITY_CONFIG.minutePaceCooldownEnabled;
     this.minutePaceDurationMs = SINGULARITY_CONFIG.minutePaceDurationMs;
     this.humanJitterEnabled = typeof options.humanJitterEnabled === 'boolean'
@@ -363,9 +432,9 @@ export class SingularityEngine {
     this.dualWebSocketEnabled = typeof options.dualWebSocketEnabled === 'boolean'
       ? options.dualWebSocketEnabled
       : Boolean(SINGULARITY_CONFIG.dualWebSocketEnabled);
-    this.h2PoolSize = Math.max(1, Number(options.h2PoolSize ?? SINGULARITY_CONFIG.h2PoolSize ?? 1));
-    this.minClaimSpacingMs = Math.max(100, Number(options.minClaimSpacingMs ?? SINGULARITY_CONFIG.minClaimSpacingMs ?? 250));
-    this.maxClaimsPerMinute = Math.max(1, Number(options.maxClaimsPerMinute ?? SINGULARITY_CONFIG.maxClaimsPerMinute ?? 12));
+    this.h2PoolSize = Math.max(1, Number(options.h2PoolSize ?? SINGULARITY_CONFIG.h2PoolSize ?? 2));
+    this.minClaimSpacingMs = Math.max(0, Number(options.minClaimSpacingMs ?? SINGULARITY_CONFIG.minClaimSpacingMs ?? 100));
+    this.maxClaimsPerMinute = Math.max(1, Number(options.maxClaimsPerMinute ?? SINGULARITY_CONFIG.maxClaimsPerMinute ?? 45));
     this.rateLimitCooldownMs = Math.max(5000, Number(options.rateLimitCooldownMs ?? SINGULARITY_CONFIG.rateLimitCooldownMs ?? 30000));
     this.serverBackoffMs = Math.max(5000, Number(options.serverBackoffMs ?? SINGULARITY_CONFIG.serverBackoffMs ?? 20000));
     this.deviceDispersionMs = hashSeed(`${os.hostname()}-${process.pid}`) % 15;
@@ -626,6 +695,7 @@ export class SingularityEngine {
         Origin: this.targetOrigin,
         Referer: `${this.targetOrigin}/login`,
         'User-Agent': this.userAgent,
+        ...buildSecChUaHeaders(this.userAgent),
         'accept-language': 'en-US,en;q=0.9'
       },
       body: JSON.stringify(body),
@@ -667,12 +737,7 @@ export class SingularityEngine {
         return { ok: false, status: 401, error: 'Login succeeded but no token was returned.' };
       }
 
-      const setCookie = typeof res.headers.get === 'function'
-        ? res.headers.get('set-cookie')
-        : res.headers['set-cookie'];
-      const cookies = setCookie
-        ? (Array.isArray(setCookie) ? setCookie.join('; ') : String(setCookie))
-        : null;
+      const cookies = parseSetCookieHeader(res.headers);
 
       this.username = cleanUser;
       this.password = password;
@@ -973,7 +1038,7 @@ export class SingularityEngine {
     while (v === 0) v = Math.random();
     const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
     const mean = (this.jitterMinMs + this.jitterMaxMs) / 2;
-    const rawDelay = Math.round(mean + z * 8.0 + (this.deviceDispersionMs % 7));
+    const rawDelay = Math.round(mean + z * 8.0);
     const bounded = Math.max(this.jitterMinMs, Math.min(this.jitterMaxMs, rawDelay));
     this.lastReflexMs = bounded;
     return bounded;
@@ -1016,12 +1081,16 @@ export class SingularityEngine {
         },
         lookup: this.dnsResolver.createLookupFn(),
         minVersion: 'TLSv1.3',
-        maxVersion: 'TLSv1.3'
+        maxVersion: 'TLSv1.3',
+        ciphers: H2_TLS_CIPHERS
       });
       this.h2Pool[slot] = client;
 
       client.on('connect', () => {
         if (this.h2Pool[slot] !== client) return;
+        try {
+          client.ping(() => {});
+        } catch {}
         this.broadcastSnapshot();
       });
 
@@ -1063,14 +1132,24 @@ export class SingularityEngine {
     }
   }
 
-  getHealthyH2Client() {
-    const alive = this.h2Pool.filter((c) => c && !c.destroyed && !c.closed);
+  getHealthyH2Entry() {
+    const alive = [];
+    for (let slot = 0; slot < this.h2Pool.length; slot += 1) {
+      const client = this.h2Pool[slot];
+      if (client && !client.destroyed && !client.closed) {
+        alive.push({ client, slot });
+      }
+    }
     if (alive.length === 0) {
       this.initHttp2Pool();
-      return this.h2Pool[0];
+      return this.h2Pool[0] ? { client: this.h2Pool[0], slot: 0 } : null;
     }
     this.h2PoolIndex = (this.h2PoolIndex + 1) % alive.length;
     return alive[this.h2PoolIndex];
+  }
+
+  getHealthyH2Client() {
+    return this.getHealthyH2Entry()?.client || this.h2Pool[0];
   }
 
   initWebSocket() {
@@ -1203,6 +1282,10 @@ export class SingularityEngine {
   }
 
   processWebSocketNotification(raw, source = 'A') {
+    if (Buffer.isBuffer(raw)) raw = raw.toString('utf8');
+    else if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+      raw = Buffer.from(raw.buffer || raw, raw.byteOffset || 0, raw.byteLength).toString('utf8');
+    }
     if (typeof raw !== 'string' || !raw) return;
     this.wsLastMessage = Date.now();
 
@@ -1213,79 +1296,133 @@ export class SingularityEngine {
       }
       return;
     }
-    if (raw === 'pong') return;
+    if (raw === 'pong' || raw.includes('"type":"ping"') || raw.includes('"type": "ping"')) return;
 
     let payoutId = null;
     let fiatAmount = 0;
 
-    if (raw.includes('"NEW"') || raw.includes('PAYOUT') || raw.includes('payout') || raw.includes('"new"')) {
-      const idIdx = raw.indexOf('"payoutId":"');
-      const altIdx = idIdx === -1 ? raw.indexOf('"id":"') : idIdx;
-      if (altIdx !== -1) {
-        const start = altIdx + (idIdx !== -1 ? 12 : 6);
-        const end = raw.indexOf('"', start);
-        payoutId = end !== -1 ? raw.slice(start, end) : raw.slice(start, start + 36);
+    const isPossibleOrderOrEvent =
+      raw.includes('PAYOUT') ||
+      raw.includes('payout') ||
+      raw.includes('"NEW"') ||
+      raw.includes('"new"') ||
+      raw.includes('\\"NEW\\"') ||
+      raw.includes('\\"new\\"') ||
+      raw.includes('order') ||
+      raw.includes('ORDER');
 
-        let amtPos = -1;
-        let offset = 0;
-        for (const [key, len] of [['"fiatAmount":', 13], ['"buyAmount":', 12], ['"amount":', 9]]) {
+    if (!isPossibleOrderOrEvent) return;
+
+    const hasNonNewMarker = NON_NEW_WS_MARKERS.some((marker) => raw.includes(marker));
+    const hasNewHint =
+      raw.includes('"NEW"') ||
+      raw.includes('\\"NEW\\"') ||
+      raw.includes('"new"') ||
+      raw.includes('\\"new\\"') ||
+      raw.includes('ORDER_NEW');
+
+    if (hasNewHint && !hasNonNewMarker) {
+      const idPatterns = [
+        { key: '"payout":{"id":"', escaped: false },
+        { key: '\\"payout\\":{\\"id\\":\\"', escaped: true },
+        { key: '"payoutId":"', escaped: false },
+        { key: '\\"payoutId\\":\\"', escaped: true },
+        { key: '"id":"', escaped: false },
+        { key: '\\"id\\":\\"', escaped: true }
+      ];
+      for (const { key, escaped } of idPatterns) {
+        const idx = raw.indexOf(key);
+        if (idx !== -1) {
+          const start = idx + key.length;
+          const end = raw.indexOf(escaped ? '\\"' : '"', start);
+          payoutId = end !== -1 ? raw.slice(start, end) : raw.slice(start, start + 36);
+          break;
+        }
+      }
+
+      if (payoutId) {
+        const amtKeys = [
+          '"fiatAmount":',
+          '\\"fiatAmount\\":',
+          '"buyAmount":',
+          '\\"buyAmount\\":',
+          '"amount":',
+          '\\"amount\\":'
+        ];
+        for (const key of amtKeys) {
           const idx = raw.indexOf(key);
           if (idx !== -1) {
-            amtPos = idx;
-            offset = len;
-            break;
+            const start = idx + key.length;
+            const cleaned = raw.slice(start, start + 28)
+              .replace(/["':,\s\\]/g, '')
+              .match(/^[-+]?[0-9]*\.?[0-9]+/);
+            if (cleaned) {
+              fiatAmount = parseFloat(cleaned[0]);
+              break;
+            }
           }
-        }
-        if (amtPos !== -1) {
-          const cleaned = raw.slice(amtPos + offset, amtPos + offset + 28)
-            .replace(/["':,\s]/g, '')
-            .match(/^[-+]?[0-9]*\.?[0-9]+/);
-          if (cleaned) fiatAmount = parseFloat(cleaned[0]);
         }
       }
     }
 
     if (!payoutId || !fiatAmount || Number.isNaN(fiatAmount) || fiatAmount <= 0) {
-      if (raw.includes('payout') || raw.includes('PAYOUT') || raw.includes('order') || raw.includes('ORDER')) {
-        try {
-          const parsed = JSON.parse(raw);
-          let d = parsed.data;
-          if (typeof d === 'string') {
-            try { d = JSON.parse(d); } catch {}
-          }
-          if (parsed.type === 'PAYOUT_ACCEPTED_BY_ANOTHER_TRADER') {
-            const takenId = d?.payoutId || d?.id;
-            if (takenId) {
-              if (this.reprobeTimers.has(takenId)) {
-                clearTimeout(this.reprobeTimers.get(takenId));
-                this.reprobeTimers.delete(takenId);
-              }
-              this.debounceAttempts.delete(takenId);
-              this.failedIds.set(takenId, Date.now() + 60000);
-              this.recentOrders.delete(takenId);
-              this.pivotToNextOrder(takenId);
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed.type === 'ping' || parsed.type === 'PAYOUT_LIMIT_CHANGED') return;
+
+        let d = parsed.data;
+        if (typeof d === 'string') {
+          try { d = JSON.parse(d); } catch {}
+        }
+
+        if (parsed.type === 'PAYOUT_ACCEPTED_BY_ANOTHER_TRADER') {
+          const takenId = d?.payoutId || d?.payout?.id || d?.id;
+          if (takenId) {
+            if (this.reprobeTimers.has(takenId)) {
+              clearTimeout(this.reprobeTimers.get(takenId));
+              this.reprobeTimers.delete(takenId);
             }
-            return;
+            this.debounceAttempts.delete(takenId);
+            this.failedIds.set(takenId, Date.now() + 60000);
+            this.recentOrders.delete(takenId);
+            this.pivotToNextOrder(takenId);
           }
-          if (
-            parsed.type === 'PAYOUT_STATUS_CHANGED' ||
-            parsed.type === 'PAYOUT_CONFIRMED' ||
-            parsed.type === 'PAYOUT_COMPLETED' ||
-            parsed.type === 'PAYOUT_CANCELLED' ||
-            parsed.type === 'PAYOUT_REJECTED' ||
-            parsed.type === 'PAYOUT_PAID'
-          ) {
-            if (this.activeProcessingCount > 0) {
-              this.activeProcessingCount = Math.max(0, this.activeProcessingCount - 1);
-              this.broadcastSnapshot();
-            }
-            return;
+          return;
+        }
+
+        const p = d?.payout || d;
+        const status = String(p?.status || d?.status || '').toUpperCase();
+
+        const isSettlementEvent =
+          SETTLED_PAYOUT_STATUSES.has(status) ||
+          (
+            (parsed.type === 'PAYOUT_STATUS_CHANGED' ||
+              parsed.type === 'PAYOUT_CONFIRMED' ||
+              parsed.type === 'PAYOUT_COMPLETED' ||
+              parsed.type === 'PAYOUT_CANCELLED' ||
+              parsed.type === 'PAYOUT_REJECTED' ||
+              parsed.type === 'PAYOUT_PAID') &&
+            status !== 'NEW' &&
+            status !== 'PROCESSING'
+          );
+
+        if (isSettlementEvent) {
+          if (this.activeProcessingCount > 0) {
+            this.activeProcessingCount = Math.max(0, this.activeProcessingCount - 1);
+            this.broadcastSnapshot();
           }
-          const p = d?.payout || d;
-          payoutId = payoutId || d?.payoutId || p?.id || p?.payoutId || d?.id;
-          const fallbackAmt = Number(d?.fiatAmount || p?.fiatAmount || p?.buyAmount || p?.amount || d?.buyAmount || d?.amount || 0);
-          if (fallbackAmt > 0) fiatAmount = fallbackAmt;
-        } catch {}
+          return;
+        }
+
+        if (status && status !== 'NEW') return;
+
+        payoutId = d?.payoutId || p?.id || p?.payoutId || d?.id || null;
+        const fallbackAmt = Number(
+          d?.fiatAmount || p?.fiatAmount || p?.buyAmount || p?.amount || d?.buyAmount || d?.amount || 0
+        );
+        if (fallbackAmt > 0) fiatAmount = fallbackAmt;
+      } catch {
+        return;
       }
     }
 
@@ -1357,15 +1494,21 @@ export class SingularityEngine {
         this.recentOrders.delete(id);
         continue;
       }
-      if (id === contestedId || this.claimedIds.has(id) || this.inFlight.has(id) || this.failedIds.has(id)) continue;
+      const failExp = this.failedIds.get(id);
+      if (id === contestedId || this.claimedIds.has(id) || this.inFlight.has(id) || (failExp && now < failExp)) continue;
       if (this.isAmountInFilter(ord.fiatAmount)) {
-        this.dispatchClaimSingleBuffer(id, ord.fiatAmount, currentEpoch);
+        if (contestedId && this.reprobeTimers.has(contestedId)) {
+          clearTimeout(this.reprobeTimers.get(contestedId));
+          this.reprobeTimers.delete(contestedId);
+          this.debounceAttempts.delete(contestedId);
+        }
+        this.dispatchClaimSingleBuffer(id, ord.fiatAmount, currentEpoch, { bypassSpacing: true });
         break;
       }
     }
   }
 
-  dispatchClaimSingleBuffer(orderId, fiatAmount, capturedEpoch = null) {
+  dispatchClaimSingleBuffer(orderId, fiatAmount, capturedEpoch = null, { bypassSpacing = false } = {}) {
     const nowMs = Date.now();
     if (this.isPaused || (capturedEpoch !== null && capturedEpoch !== this.engineEpoch)) return false;
     if (this.minutePaceCooldownEnabled && nowMs < this.minutePaceUntil) return false;
@@ -1378,7 +1521,7 @@ export class SingularityEngine {
     if (this.claimedIds.has(orderId)) return false;
     if (this.inFlight.size >= this.maxProcessingCap && !this.inFlight.has(orderId)) return false;
 
-    if (nowMs - this.lastClaimDispatchTime < this.minClaimSpacingMs) return false;
+    if (!bypassSpacing && nowMs - this.lastClaimDispatchTime < this.minClaimSpacingMs) return false;
 
     // Sliding 60s claim budget prevents runaway API bursts across distributed users
     this.recentClaimTimestamps = this.recentClaimTimestamps.filter((ts) => nowMs - ts < 60000);
@@ -1390,7 +1533,9 @@ export class SingularityEngine {
     const reqPath = `${this.pathPrefix}${orderId}${this.pathSuffix}`;
     if (isForbiddenExchangePath(reqPath)) return false;
 
-    const client = this.getHealthyH2Client();
+    const h2Entry = this.getHealthyH2Entry();
+    const client = h2Entry?.client;
+    const slot = h2Entry?.slot ?? 0;
     if (!client || client.destroyed) return false;
 
     this.lastClaimDispatchTime = nowMs;
@@ -1409,7 +1554,9 @@ export class SingularityEngine {
         'accept-language': 'en-US,en;q=0.9',
         origin: this.targetOrigin,
         referer: `${this.targetOrigin}/pwa/app/buy`,
-        'user-agent': this.userAgent
+        'user-agent': this.userAgent,
+        ...buildSecChUaHeaders(this.userAgent),
+        priority: 'u=1, i'
       };
       if (this.cookies) reqHeaders.cookie = this.cookies;
 
@@ -1422,7 +1569,7 @@ export class SingularityEngine {
         this.inFlight.delete(orderId);
         this.quarantinedInFlight.delete(orderId);
         this.failedIds.set(orderId, Date.now() + 60000);
-        this.initHttp2Pool();
+        this.initHttp2Session(slot);
       });
 
       req.end('{}');
@@ -1531,7 +1678,7 @@ export class SingularityEngine {
           this.reprobeTimers.delete(orderId);
           if (!this.isPaused && this.engineEpoch === reprobeEpoch && !this.claimedIds.has(orderId) && !this.inFlight.has(orderId)) {
             this.failedIds.delete(orderId);
-            this.dispatchClaimSingleBuffer(orderId, fiatAmount, reprobeEpoch);
+            this.dispatchClaimSingleBuffer(orderId, fiatAmount, reprobeEpoch, { bypassSpacing: true });
           }
         }, delay);
         this.reprobeTimers.set(orderId, timer);
@@ -1593,12 +1740,14 @@ export class SingularityEngine {
     } else if (isAuthErr) {
       this.consecutiveErrors += 1;
       this.failedIds.set(orderId, Date.now() + 20000);
-      if (this.consecutiveErrors >= this.maxConsecutiveErrors || !this.username || !this.password) {
+      if (this.consecutiveErrors >= this.maxConsecutiveErrors) {
         this.pauseEngine('AUTH_FATAL');
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Your session could not be verified. Please contact the developer.' });
-      } else {
+      } else if (this.username && this.password) {
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Refreshing session...' });
         this.renewTokenOverlapping().catch(() => {});
+      } else {
+        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Session check warning — continuing.' });
       }
     } else {
       this.failedIds.set(orderId, Date.now() + 30000);
