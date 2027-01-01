@@ -18,6 +18,50 @@ sealed class WsEvent {
 object SingularityProtocol {
     private val jwtRegex = Regex("([A-Za-z0-9\\-_=]{20,}\\.[A-Za-z0-9\\-_=]{20,}\\.[A-Za-z0-9\\-_=]{20,})")
     private val numRegex = Regex("^[-+]?[0-9]*\\.?[0-9]+")
+    private val cookieAttrNames = setOf(
+        "path", "domain", "expires", "max-age", "secure", "httponly",
+        "samesite", "priority", "partitioned"
+    )
+    private val settledTypeNames = setOf(
+        "PAYOUT_STATUS_CHANGED", "PAYOUT_CONFIRMED", "PAYOUT_COMPLETED",
+        "PAYOUT_CANCELLED", "PAYOUT_CANCELED", "PAYOUT_REJECTED", "PAYOUT_PAID"
+    )
+    private val settledStatusNames = setOf(
+        "CONFIRMED", "COMPLETED", "CANCELLED", "CANCELED",
+        "REJECTED", "PAID", "DONE", "CLOSED", "EXPIRED", "SETTLED"
+    )
+
+    fun parseCookieHeader(setCookieValues: List<String>?): String? {
+        if (setCookieValues.isNullOrEmpty()) return null
+        val pairs = LinkedHashMap<String, String>()
+        for (rawHeader in setCookieValues) {
+            val firstSegment = rawHeader.substringBefore(';').trim()
+            val eqIdx = firstSegment.indexOf('=')
+            if (eqIdx <= 0) continue
+            val name = firstSegment.substring(0, eqIdx).trim()
+            val value = firstSegment.substring(eqIdx + 1).trim()
+            if (name.isEmpty() || name.lowercase() in cookieAttrNames) continue
+            pairs[name] = value
+        }
+        if (pairs.isEmpty()) return null
+        return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    fun sanitizeCookieHeader(rawCookieString: String?): String? {
+        if (rawCookieString.isNullOrBlank()) return null
+        val pairs = LinkedHashMap<String, String>()
+        for (segment in rawCookieString.split(';')) {
+            val trimmed = segment.trim()
+            val eqIdx = trimmed.indexOf('=')
+            if (eqIdx <= 0) continue
+            val name = trimmed.substring(0, eqIdx).trim()
+            val value = trimmed.substring(eqIdx + 1).trim()
+            if (name.isEmpty() || name.lowercase() in cookieAttrNames) continue
+            pairs[name] = value
+        }
+        if (pairs.isEmpty()) return null
+        return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
 
     fun isForbiddenExchangePath(urlOrPath: String?): Boolean {
         val s = (urlOrPath ?: "").lowercase()
@@ -221,26 +265,121 @@ object SingularityProtocol {
     }
 
     fun parseWebSocketMessage(raw: String): WsEvent {
-        if (raw.isEmpty()) return WsEvent.Ignore
-        if (raw == "ping") return WsEvent.Ping
-        if (raw == "pong") return WsEvent.Pong
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return WsEvent.Ignore
+        if (trimmed == "ping") return WsEvent.Ping
+        if (trimmed == "pong") return WsEvent.Pong
+
+        if (trimmed.startsWith("{")) {
+            try {
+                val parsed = JSONObject(trimmed)
+                val typeUpper = parsed.optString("type", "").trim().uppercase()
+                if (typeUpper == "PING") return WsEvent.Ping
+                if (typeUpper == "PONG") return WsEvent.Pong
+
+                val rawD = parsed.opt("data")
+                val d = when (rawD) {
+                    is JSONObject -> rawD
+                    is String -> {
+                        val ds = rawD.trim()
+                        if (ds.startsWith("{")) try { JSONObject(ds) } catch (_: Exception) { null } else null
+                    }
+                    else -> null
+                }
+                val p = d?.optJSONObject("payout") ?: d
+
+                if (typeUpper == "PAYOUT_ACCEPTED_BY_ANOTHER_TRADER") {
+                    val takenId = d?.optString("payoutId", "")?.ifEmpty {
+                        p?.optString("id", "")?.ifEmpty {
+                            p.optString("payoutId", "").ifEmpty { d.optString("id", "") }
+                        }
+                    }?.ifEmpty { parsed.optString("payoutId", "") }
+                    return if (!takenId.isNullOrEmpty()) WsEvent.OrderTaken(takenId) else WsEvent.Ignore
+                }
+
+                if (typeUpper in settledTypeNames) {
+                    return WsEvent.OrderSettled
+                }
+
+                if (typeUpper == "PAYOUT_LIMIT_CHANGED") {
+                    return WsEvent.Ignore
+                }
+
+                val statusUpper = (p?.optString("status", "")?.ifEmpty {
+                    d?.optString("status", "")
+                } ?: parsed.optString("status", "")).trim().uppercase()
+
+                if (statusUpper in settledStatusNames) {
+                    return WsEvent.OrderSettled
+                }
+                if (statusUpper == "TAKEN" || statusUpper == "ACCEPTED_BY_ANOTHER_TRADER") {
+                    val takenId = d?.optString("payoutId", "")?.ifEmpty {
+                        p?.optString("id", "")?.ifEmpty {
+                            p.optString("payoutId", "").ifEmpty { d.optString("id", "") }
+                        }
+                    }
+                    return if (!takenId.isNullOrEmpty()) WsEvent.OrderTaken(takenId) else WsEvent.Ignore
+                }
+                // Transition frames (e.g. {"type":"PAYOUT","data":"{\"status\":\"PROCESSING\",...}"}) are not new orders
+                if (statusUpper.isNotEmpty() && statusUpper != "NEW") {
+                    return WsEvent.Ignore
+                }
+
+                val payoutId = d?.optString("payoutId", "")?.ifEmpty {
+                    p?.optString("id", "")?.ifEmpty {
+                        p.optString("payoutId", "").ifEmpty { d.optString("id", "") }
+                    }
+                }?.ifEmpty {
+                    parsed.optString("payoutId", "").ifEmpty { parsed.optString("id", "") }
+                }
+
+                val fiatAmount = listOf(
+                    d?.optDouble("fiatAmount", 0.0) ?: 0.0,
+                    p?.optDouble("fiatAmount", 0.0) ?: 0.0,
+                    p?.optDouble("buyAmount", 0.0) ?: 0.0,
+                    p?.optDouble("amount", 0.0) ?: 0.0,
+                    d?.optDouble("buyAmount", 0.0) ?: 0.0,
+                    d?.optDouble("amount", 0.0) ?: 0.0,
+                    parsed.optDouble("fiatAmount", 0.0),
+                    parsed.optDouble("buyAmount", 0.0),
+                    parsed.optDouble("amount", 0.0)
+                ).firstOrNull { !it.isNaN() && it > 0.0 } ?: 0.0
+
+                if (!payoutId.isNullOrEmpty() && fiatAmount > 0.0) {
+                    return WsEvent.OrderNew(payoutId, fiatAmount)
+                }
+                return WsEvent.Ignore
+            } catch (_: Exception) {
+                // Fall through to substring recovery only for malformed/truncated non-JSON frames
+            }
+        }
+
+        // Non-JSON / malformed fallback: only extract NEW order if not a taken/status/limit frame
+        val upper = trimmed.uppercase()
+        if (upper.contains("PAYOUT_ACCEPTED_BY_ANOTHER_TRADER") ||
+            upper.contains("PAYOUT_LIMIT_CHANGED") ||
+            upper.contains("\"PROCESSING\"")
+        ) {
+            return WsEvent.Ignore
+        }
 
         var payoutId: String? = null
         var fiatAmount = 0.0
-
-        if (raw.contains("\"NEW\"") || raw.contains("PAYOUT") || raw.contains("payout") || raw.contains("\"new\"")) {
-            val idIdx = raw.indexOf("\"payoutId\":\"")
-            val altIdx = if (idIdx == -1) raw.indexOf("\"id\":\"") else idIdx
+        if (trimmed.contains("\"NEW\"") || trimmed.contains("\"new\"") ||
+            trimmed.contains("PAYOUT", ignoreCase = true) || trimmed.contains("order", ignoreCase = true)
+        ) {
+            val idIdx = trimmed.indexOf("\"payoutId\":\"")
+            val altIdx = if (idIdx == -1) trimmed.indexOf("\"id\":\"") else idIdx
             if (altIdx != -1) {
                 val start = altIdx + if (idIdx != -1) 12 else 6
-                val end = raw.indexOf('"', start)
-                payoutId = if (end != -1) raw.substring(start, end) else raw.substring(start, (start + 36).coerceAtMost(raw.length))
+                val end = trimmed.indexOf('"', start)
+                payoutId = if (end != -1) trimmed.substring(start, end) else trimmed.substring(start, (start + 36).coerceAtMost(trimmed.length))
 
                 var amtPos = -1
                 var offset = 0
                 val amtKeys = listOf("\"fiatAmount\":" to 13, "\"buyAmount\":" to 12, "\"amount\":" to 9)
                 for ((k, len) in amtKeys) {
-                    val idx = raw.indexOf(k)
+                    val idx = trimmed.indexOf(k)
                     if (idx != -1) {
                         amtPos = idx
                         offset = len
@@ -248,63 +387,14 @@ object SingularityProtocol {
                     }
                 }
                 if (amtPos != -1) {
-                    val sliceEnd = (amtPos + offset + 28).coerceAtMost(raw.length)
-                    val cleaned = raw.substring(amtPos + offset, sliceEnd)
+                    val sliceEnd = (amtPos + offset + 28).coerceAtMost(trimmed.length)
+                    val cleaned = trimmed.substring(amtPos + offset, sliceEnd)
                         .replace(Regex("[\"'\\s:,]"), "")
                     val m = numRegex.find(cleaned)
                     if (m != null) {
                         fiatAmount = m.value.toDoubleOrNull() ?: 0.0
                     }
                 }
-            }
-        }
-
-        if (payoutId.isNullOrEmpty() || fiatAmount <= 0.0) {
-            if (raw.contains("payout", ignoreCase = true) || raw.contains("order", ignoreCase = true)) {
-                try {
-                    val parsed = JSONObject(raw)
-                    val type = parsed.optString("type", "")
-                    val rawD = parsed.opt("data")
-                    val d = when (rawD) {
-                        is JSONObject -> rawD
-                        is String -> try { JSONObject(rawD) } catch (_: Exception) { null }
-                        else -> null
-                    }
-
-                    if (type == "PAYOUT_ACCEPTED_BY_ANOTHER_TRADER") {
-                        val takenId = d?.optString("payoutId", "")?.ifEmpty { d.optString("id", "") }
-                        return if (!takenId.isNullOrEmpty()) WsEvent.OrderTaken(takenId) else WsEvent.Ignore
-                    }
-
-                    if (type == "PAYOUT_STATUS_CHANGED" ||
-                        type == "PAYOUT_CONFIRMED" ||
-                        type == "PAYOUT_COMPLETED" ||
-                        type == "PAYOUT_CANCELLED" ||
-                        type == "PAYOUT_REJECTED" ||
-                        type == "PAYOUT_PAID"
-                    ) {
-                        return WsEvent.OrderSettled
-                    }
-
-                    val p = d?.optJSONObject("payout") ?: d
-                    if (payoutId.isNullOrEmpty()) {
-                        payoutId = d?.optString("payoutId", "")?.ifEmpty {
-                            p?.optString("id", "")?.ifEmpty {
-                                p.optString("payoutId", "").ifEmpty { d.optString("id", "") }
-                            }
-                        }
-                    }
-                    val fallbackAmt = listOf(
-                        d?.optDouble("fiatAmount", 0.0) ?: 0.0,
-                        p?.optDouble("fiatAmount", 0.0) ?: 0.0,
-                        p?.optDouble("buyAmount", 0.0) ?: 0.0,
-                        p?.optDouble("amount", 0.0) ?: 0.0,
-                        d?.optDouble("buyAmount", 0.0) ?: 0.0,
-                        d?.optDouble("amount", 0.0) ?: 0.0
-                    ).firstOrNull { !it.isNaN() && it > 0.0 } ?: 0.0
-
-                    if (fallbackAmt > 0.0) fiatAmount = fallbackAmt
-                } catch (_: Exception) {}
             }
         }
 

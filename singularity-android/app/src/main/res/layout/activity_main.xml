@@ -185,7 +185,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
-                        android:text="Local device execution • v1.0.10"
+                        android:text="Local device execution • v1.0.11"
                         android:textColor="@color/sg_muted"
                         android:textSize="12sp" />
 
@@ -386,7 +386,7 @@
                                     android:maxLines="1"
                                     android:singleLine="true"
                                     android:ellipsize="end"
-                                    android:text="0/s • 18-55ms"
+                                    android:text="0/s • 15-45ms"
                                     android:textColor="@color/sg_muted"
                                     android:textSize="9sp" />
                             </LinearLayout>

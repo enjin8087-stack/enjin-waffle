@@ -14,8 +14,14 @@ class SingularitySafetyTest {
     fun hardenedDefaultsEnforceZeroLoadAndAntiCollision() {
         assertFalse(SingularityConfig.DUAL_WEBSOCKET_ENABLED)
         assertTrue(SingularityConfig.HUMAN_JITTER_ENABLED)
-        assertTrue(SingularityConfig.MIN_CLAIM_SPACING_MS >= 250L)
-        assertTrue(SingularityConfig.MAX_CLAIMS_PER_MINUTE <= 12)
+        assertEquals(15L, SingularityConfig.JITTER_MIN_MS)
+        assertEquals(45L, SingularityConfig.JITTER_MAX_MS)
+        assertEquals(100L, SingularityConfig.MIN_CLAIM_SPACING_MS)
+        assertEquals(150L, SingularityConfig.REPROBE_DELAY_MS)
+        assertTrue(SingularityConfig.REPROBE_DELAY_MS > SingularityConfig.MIN_CLAIM_SPACING_MS)
+        assertEquals(45, SingularityConfig.MAX_CLAIMS_PER_MINUTE)
+        assertEquals(2000L, SingularityConfig.CLAIM_TIMEOUT_MS)
+        assertEquals(15_000L, SingularityConfig.WS_PING_INTERVAL_MS)
         assertTrue(SingularityConfig.BROWSER_UA.contains("Android"))
         assertTrue(SingularityConfig.BROWSER_UA.contains("Mobile"))
 
@@ -72,7 +78,7 @@ class SingularitySafetyTest {
 
             for (i in 0 until 20) {
                 val d = engine.generateReflexDelayMs()
-                assertTrue("Delay $d out of [18, 55]", d in 18L..55L)
+                assertTrue("Delay $d out of [15, 45]", d in 15L..45L)
             }
 
             // Accepted by another trader (409 / body message) -> INFO notice, no pause, next order allowed
@@ -82,8 +88,15 @@ class SingularitySafetyTest {
             assertEquals(SliderHealth.INFO, notices.last().first)
             assertTrue(notices.last().second.contains("accepted by another", ignoreCase = true))
 
-            // 424 simultaneous -> INFO notice only, never pauses engine
-            engine.handleClaimHttpResponse("order-simul001", 25000.0, 424, """{"message":"simultaneous order"}""", 12L, false)
+            // 424 ERROR_PAYOUT_ALREADY_PROCESSED with message:null -> INFO notice only, never pauses or locks engine
+            engine.handleClaimHttpResponse(
+                "order-simul001",
+                25000.0,
+                424,
+                """{"status":424,"statusName":"FAILED_DEPENDENCY","error":"ERROR_PAYOUT_ALREADY_PROCESSED","message":null,"payload":{}}""",
+                12L,
+                false
+            )
             assertFalse(engine.isPaused.get())
             assertEquals(0, engine.consecutiveErrors.get())
             assertEquals(SliderHealth.INFO, notices.last().first)
@@ -140,5 +153,53 @@ class SingularitySafetyTest {
         standalone.token = "header.payload.signaturevalue"
         standalone.shutdown()
         assertTrue(standalone.getStatusSnapshot().authenticated)
+    }
+
+    @Test
+    fun claimHeadersAndSpacingAndReprobeWorkCleanly() {
+        val engine = SingularityEngine(renderUrl = "")
+        try {
+            engine.token = "header.payload.signaturevalue"
+            engine.cookies = "session=abc123; cf_bm=xyz"
+            engine.isPaused.set(false)
+
+            val req = engine.buildClaimRequest("order-12345678", "header.payload.signaturevalue")
+            assertEquals("POST", req.method)
+            assertTrue(req.url.encodedPath.endsWith("/api/trade-api/trader-cabinet-pwa/payouts/order-12345678/accept"))
+            assertEquals("Bearer header.payload.signaturevalue", req.header("Authorization"))
+            assertEquals("application/json", req.body?.contentType()?.toString())
+            assertEquals(2L, req.body?.contentLength())
+            assertEquals(SingularityConfig.SEC_CH_UA, req.header("sec-ch-ua"))
+            assertEquals("?1", req.header("sec-ch-ua-mobile"))
+            assertEquals("\"Android\"", req.header("sec-ch-ua-platform"))
+            assertEquals("empty", req.header("sec-fetch-dest"))
+            assertEquals("cors", req.header("sec-fetch-mode"))
+            assertEquals("same-origin", req.header("sec-fetch-site"))
+            assertEquals("u=1, i", req.header("priority"))
+            assertEquals("session=abc123; cf_bm=xyz", req.header("Cookie"))
+
+            // Rejected order in failedIds must NOT mutate lastClaimDispatchMs or recentClaimTimestamps
+            val now = System.currentTimeMillis()
+            engine.lastClaimDispatchMs.set(now - 5000L)
+            engine.failedIds["order-failed01"] = now + 10_000L
+            synchronized(engine.recentClaimTimestamps) { engine.recentClaimTimestamps.clear() }
+            assertFalse(engine.dispatchClaim("order-failed01", 25000.0, engine.engineEpoch.get()))
+            assertEquals(now - 5000L, engine.lastClaimDispatchMs.get())
+            assertEquals(0, engine.recentClaimTimestamps.size)
+
+            // 429 ERROR_DEBOUNCE schedules 1 reprobe (> 100ms spacing)
+            engine.handleClaimHttpResponse("order-debounce1", 25000.0, 429, """{"error":"ERROR_DEBOUNCE"}""", 15L, false)
+            assertTrue(engine.reprobeTimers.containsKey("order-debounce1"))
+            engine.reprobeTimers.remove("order-debounce1")?.cancel(false)
+
+            // Expired failedIds entry must be cleared and pivoted in pivotToNextOrder
+            engine.failedIds["order-expired1"] = now - 1000L
+            engine.bufferOrderForTest("order-expired1", 25000.0, now)
+            engine.lastClaimDispatchMs.set(now - 1000L)
+            engine.pivotToNextOrder("order-contested1")
+            assertFalse(engine.failedIds.containsKey("order-expired1"))
+        } finally {
+            engine.shutdown()
+        }
     }
 }

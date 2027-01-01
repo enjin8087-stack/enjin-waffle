@@ -68,5 +68,58 @@ class SingularityProtocolTest {
             WsEvent.OrderSettled,
             SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_CONFIRMED","data":{}}""")
         )
+
+        // Live escaped JSON string inside `data`
+        val liveEscapedNew = """{"type":"PAYOUT","data":"{\"payout\":{\"id\":\"60ea48b4-dcad-44a6-920c-2f9b62c5abea\",\"status\":\"NEW\",\"buyAmount\":4038,\"fiatAmount\":4038}}"}"""
+        assertEquals(
+            WsEvent.OrderNew("60ea48b4-dcad-44a6-920c-2f9b62c5abea", 4038.0),
+            SingularityProtocol.parseWebSocketMessage(liveEscapedNew)
+        )
+
+        // Live transition status=PROCESSING must be ignored (neither OrderNew nor OrderSettled)
+        val liveProcessing = """{"type":"PAYOUT","data":"{\"reason\":null,\"status\":\"PROCESSING\",\"payoutId\":\"60ea48b4-dcad-44a6-920c-2f9b62c5abea\",\"deadlineSeconds\":1800}"}"""
+        assertEquals(WsEvent.Ignore, SingularityProtocol.parseWebSocketMessage(liveProcessing))
+
+        // Live taken frame even when fiatAmount is present must not be misclassified as OrderNew
+        val liveTaken = """{"type":"PAYOUT_ACCEPTED_BY_ANOTHER_TRADER","data":"{\"payout\":null,\"status\":\"PROCESSING\",\"payoutId\":\"ord-taken-1\",\"fiatAmount\":45000}"}"""
+        assertEquals(WsEvent.OrderTaken("ord-taken-1"), SingularityProtocol.parseWebSocketMessage(liveTaken))
+
+        // Live limit & JSON ping frames
+        assertEquals(
+            WsEvent.Ignore,
+            SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_LIMIT_CHANGED","data":"{\"limit\":4000,\"current\":1041.15}"}""")
+        )
+        assertEquals(
+            WsEvent.Ping,
+            SingularityProtocol.parseWebSocketMessage("""{"type":"ping","userId":"846b1baf-c65f-4006-9ee5-c7ed9e0c7d8d"}""")
+        )
+
+        // NEW fallback without "payout"/"order" substring
+        assertEquals(
+            WsEvent.OrderNew("ord-new-999", 12000.0),
+            SingularityProtocol.parseWebSocketMessage("""{"type":"NEW","data":{"id":"ord-new-999","amount":12000}}""")
+        )
+
+        // Settled status inside PAYOUT frame
+        assertEquals(
+            WsEvent.OrderSettled,
+            SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT","data":"{\"status\":\"COMPLETED\",\"payoutId\":\"ord-done-1\"}"}""")
+        )
+    }
+
+    @Test
+    fun parseAndSanitizeCookieHeadersStripAttributes() {
+        val parsed = SingularityProtocol.parseCookieHeader(
+            listOf(
+                "session=abc123; Path=/; HttpOnly; Secure; SameSite=Lax",
+                "cf_bm=xyz; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/"
+            )
+        )
+        assertEquals("session=abc123; cf_bm=xyz", parsed)
+        assertEquals(
+            "session=abc123; cf_bm=xyz",
+            SingularityProtocol.sanitizeCookieHeader("session=abc123; Path=/; HttpOnly; cf_bm=xyz; Secure")
+        )
+        assertNull(SingularityProtocol.parseCookieHeader(emptyList()))
     }
 }
