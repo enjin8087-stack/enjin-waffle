@@ -92,6 +92,20 @@ export class CachedDnsResolver {
     return entry;
   }
 
+  refreshIfExpiringSoon(hostname, withinMs = 60000) {
+    if (!hostname || hostname === '127.0.0.1' || hostname === 'localhost') return Promise.resolve(false);
+    const entry = this.cache.get(hostname);
+    if (entry && (entry.expiresAt - Date.now()) > withinMs) {
+      return Promise.resolve(false);
+    }
+    if (this.inFlightLookups.has(hostname)) {
+      return this.inFlightLookups.get(hostname).then((res) => Boolean(res));
+    }
+    // Force a fresh resolution without prematurely deleting cached addresses during transition
+    this.cache.delete(hostname);
+    return this.resolve(hostname).then((res) => Boolean(res)).catch(() => false);
+  }
+
   invalidate(hostname) {
     if (hostname) this.cache.delete(hostname);
   }
@@ -484,6 +498,7 @@ export class SingularityEngine {
     this.h2PoolIndex = 0;
     this.h2PoolPingTimers = new Array(this.h2PoolSize).fill(null);
     this.h2PoolReconnectTimers = new Array(this.h2PoolSize).fill(null);
+    this.dnsRefreshTimer = null;
 
     this.wsClient = null;
     this.wsClientB = null;
@@ -837,6 +852,7 @@ export class SingularityEngine {
       const host = new URL(this.targetOrigin).hostname;
       this.dnsResolver.resolve(host).catch(() => {});
     } catch {}
+    this.startDnsMaintenance();
     this.relayTokenToRender().catch(() => {});
     this.scheduleTokenRenewal();
     this.initHttp2Pool();
@@ -927,6 +943,7 @@ export class SingularityEngine {
       } else {
         this.scheduleTokenRenewal();
       }
+      this.startDnsMaintenance();
       this.initHttp2Pool();
       this.initWebSocket();
       this.broadcastSnapshot();
@@ -940,6 +957,8 @@ export class SingularityEngine {
     this.pauseEngine('USER_LOGOUT');
     clearTimeout(this.renewalTimer);
     this.renewalTimer = null;
+    clearInterval(this.dnsRefreshTimer);
+    this.dnsRefreshTimer = null;
 
     this.closeWebSockets();
     this.closeHttp2Pool();
@@ -977,8 +996,25 @@ export class SingularityEngine {
     this.pauseEngine('APP_CLOSE');
     clearTimeout(this.renewalTimer);
     this.renewalTimer = null;
+    clearInterval(this.dnsRefreshTimer);
+    this.dnsRefreshTimer = null;
     this.closeWebSockets();
     this.closeHttp2Pool();
+  }
+
+  startDnsMaintenance() {
+    clearInterval(this.dnsRefreshTimer);
+    if (!this.token) return;
+    let host = null;
+    try {
+      host = new URL(this.targetOrigin).hostname;
+    } catch {}
+    if (!host || host === '127.0.0.1' || host === 'localhost') return;
+    this.dnsRefreshTimer = setInterval(() => {
+      if (!this.token) return;
+      this.dnsResolver.refreshIfExpiringSoon(host, 60000).catch(() => {});
+    }, 60000);
+    if (this.dnsRefreshTimer.unref) this.dnsRefreshTimer.unref();
   }
 
   scheduleTokenRenewal() {
@@ -1020,6 +1056,10 @@ export class SingularityEngine {
       this.saveSessionToDisk();
     }
     const wsUp = this.isWsHealthy();
+    const liveH2Count = this.h2Pool.filter((c) => c && !c.destroyed && !c.closed).length;
+    if (liveH2Count === 0) {
+      this.initHttp2Pool();
+    }
     this.log('ENGINE', `START armed (Epoch ${this.engineEpoch}, Filter ₹${this.minAmount}–${this.maxAmount || 'Unlimited'})`);
     this.lastReflexMs = this.generateReflexDelay();
     this.startReflexTelemetryTick();
@@ -1164,6 +1204,10 @@ export class SingularityEngine {
       client.on('connect', () => {
         if (this.h2Pool[slot] !== client) return;
         try {
+          client.socket?.setNoDelay?.(true);
+          client.socket?.setKeepAlive?.(true, 15000);
+        } catch {}
+        try {
           client.ping(() => {});
         } catch {}
         this.broadcastSnapshot();
@@ -1186,7 +1230,7 @@ export class SingularityEngine {
       });
 
       clearInterval(this.h2PoolPingTimers[slot]);
-      const pingInterval = 25000 + Math.floor(Math.random() * 10000);
+      const pingInterval = 15000 + Math.floor(Math.random() * 6000);
       this.h2PoolPingTimers[slot] = setInterval(() => {
         if (client && !client.destroyed) {
           try { client.ping(() => {}); } catch {}

@@ -88,6 +88,31 @@ class CachedDohDns(
         return selected
     }
 
+    /**
+     * Background pre-refresh so live claim dispatches never stall on an expired TTL.
+     */
+    fun refreshIfExpiringSoon(hostname: String, withinMs: Long = 60_000L): Boolean {
+        val key = hostname.trim().lowercase()
+        if (key.isEmpty() || key == "127.0.0.1" || key == "localhost") return false
+        val now = System.currentTimeMillis()
+        val cached = cache[key]
+        if (cached != null && cached.addresses.isNotEmpty() && (cached.expiresAtMs - now) > withinMs) {
+            return false
+        }
+        return try {
+            val resolved = systemDns.lookup(hostname)
+            val ipv4Only = preferIpv4(resolved)
+            if (ipv4Only.isNotEmpty()) {
+                cache[key] = CacheEntry(ipv4Only, System.currentTimeMillis() + ttlMs.coerceAtLeast(5_000L))
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun queryPublicDoh(hostname: String): List<InetAddress> {
         if (hostname == "127.0.0.1" || hostname.equals("localhost", ignoreCase = true)) {
             return emptyList()

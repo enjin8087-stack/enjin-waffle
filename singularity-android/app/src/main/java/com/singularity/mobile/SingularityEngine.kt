@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -16,6 +17,8 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.ArrayDeque
@@ -26,6 +29,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -91,7 +95,34 @@ class SingularityEngine(
         const val PROCESSING_SLOT_TTL_MS = 1_800_000L
         const val WS_STALE_THRESHOLD_MS = 25_000L
         const val WS_HEALTH_CHECK_INTERVAL_SEC = 10L
+        const val H2_PING_INTERVAL_SEC = 15L
+        const val TRANSPORT_MAINT_INTERVAL_SEC = 20L
         const val SNAPSHOT_DEBOUNCE_MS = 30_000L
+    }
+
+    private class LowDelaySocketFactory(
+        private val delegate: SocketFactory = getDefault()
+    ) : SocketFactory() {
+        private fun tune(socket: Socket): Socket {
+            try {
+                socket.tcpNoDelay = true
+            } catch (_: Exception) {}
+            try {
+                socket.setKeepAlive(true)
+            } catch (_: Exception) {}
+            try {
+                socket.trafficClass = 0x10
+            } catch (_: Exception) {}
+            return socket
+        }
+
+        override fun createSocket(): Socket = tune(delegate.createSocket())
+        override fun createSocket(host: String?, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            tune(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress?, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            tune(delegate.createSocket(address, port, localAddress, localPort))
     }
 
     interface Listener {
@@ -120,25 +151,46 @@ class SingularityEngine(
         .pingInterval(28, TimeUnit.SECONDS)
         .build()
 
-    internal val claimPool = ConnectionPool(3, 5, TimeUnit.MINUTES)
+    internal val claimPool = ConnectionPool(3, 10, TimeUnit.MINUTES)
 
-    private val claimHttpClient: OkHttpClient = OkHttpClient.Builder()
+    private val claimDispatcher: Dispatcher = Dispatcher(
+        Executors.newCachedThreadPool { r ->
+            Thread(r, "Singularity-Claim-HTTP").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY
+            }
+        }
+    ).apply {
+        maxRequests = 16
+        maxRequestsPerHost = 12
+    }
+
+    internal val claimHttpClient: OkHttpClient = OkHttpClient.Builder()
         .dns(dnsCache)
+        .dispatcher(claimDispatcher)
+        .socketFactory(LowDelaySocketFactory())
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .connectionPool(claimPool)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(SingularityConfig.CLAIM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .writeTimeout(SingularityConfig.CLAIM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .callTimeout(SingularityConfig.CLAIM_TIMEOUT_MS + 500L, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(H2_PING_INTERVAL_SEC, TimeUnit.SECONDS)
         .build()
 
     private val wsHttpClient: OkHttpClient = httpClient.newBuilder()
+        .socketFactory(LowDelaySocketFactory())
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(SingularityConfig.WS_PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
         .build()
 
     private val executor: ScheduledExecutorService = Executors.newScheduledThreadPool(3)
+    private val claimScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "Singularity-Claim-Timer").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+        }
+    }
     private val isShutdown = AtomicBoolean(false)
     private val lastH2WarmMs = AtomicLong(0L)
     private val isH2Warming = AtomicBoolean(false)
@@ -205,6 +257,7 @@ class SingularityEngine(
     @Volatile private var wsPingTaskB: ScheduledFuture<*>? = null
     @Volatile private var wsLaunchBTask: ScheduledFuture<*>? = null
     @Volatile private var wsHealthTask: ScheduledFuture<*>? = null
+    @Volatile private var transportMaintTask: ScheduledFuture<*>? = null
     @Volatile private var renewalTask: ScheduledFuture<*>? = null
     @Volatile private var keepaliveTask: ScheduledFuture<*>? = null
     @Volatile private var pacerTickTask: ScheduledFuture<*>? = null
@@ -509,6 +562,7 @@ class SingularityEngine(
         }
         initWebSockets()
         warmHttp2ConnectionAsync()
+        startTransportMaintenance()
         notifySnapshot()
         return true
     }
@@ -526,7 +580,8 @@ class SingularityEngine(
         }
         generateReflexDelayMs()
         persistSession(wasRunning = true)
-        warmHttp2ConnectionAsync()
+        warmHttp2ConnectionAsync(force = claimPool.connectionCount() == 0)
+        startTransportMaintenance()
         val wsUp = wsAConnected.get() || wsBConnected.get()
         listener?.onEngineNotice(
             if (wsUp) SliderHealth.HEALTHY else SliderHealth.CONNECTING,
@@ -604,6 +659,8 @@ class SingularityEngine(
         stopEngine()
         renewalTask?.cancel(false)
         renewalTask = null
+        transportMaintTask?.cancel(false)
+        transportMaintTask = null
         closeWebSockets()
 
         token = null
@@ -643,10 +700,14 @@ class SingularityEngine(
         stopEngine()
         renewalTask?.cancel(false)
         renewalTask = null
+        transportMaintTask?.cancel(false)
+        transportMaintTask = null
         closeWebSockets()
         keepaliveTask?.cancel(false)
         pacerTickTask?.cancel(false)
         claimPool.evictAll()
+        try { claimDispatcher.executorService.shutdownNow() } catch (_: Exception) {}
+        claimScheduler.shutdownNow()
         executor.shutdownNow()
     }
 
@@ -909,6 +970,27 @@ class SingularityEngine(
         }
     }
 
+    internal fun startTransportMaintenance() {
+        transportMaintTask?.cancel(false)
+        if (isShutdown.get() || token.isNullOrBlank()) return
+        transportMaintTask = executor.scheduleAtFixedRate({
+            maintainClaimTransportOnce()
+        }, TRANSPORT_MAINT_INTERVAL_SEC, TRANSPORT_MAINT_INTERVAL_SEC, TimeUnit.SECONDS)
+    }
+
+    internal fun maintainClaimTransportOnce() {
+        if (isShutdown.get() || token.isNullOrBlank()) return
+        try {
+            val host = java.net.URI(targetOrigin).host
+            if (!host.isNullOrBlank()) {
+                dnsCache.refreshIfExpiringSoon(host, 60_000L)
+            }
+        } catch (_: Exception) {}
+        if (!isPaused.get() && claimPool.connectionCount() == 0) {
+            warmHttp2ConnectionAsync(force = true)
+        }
+    }
+
     internal fun warmHttp2ConnectionAsync(force: Boolean = false) {
         if (isShutdown.get() || token.isNullOrBlank()) return
         val now = System.currentTimeMillis()
@@ -1122,7 +1204,7 @@ class SingularityEngine(
 
     private fun schedulePendingJitterTask(delayMs: Long, block: () -> Unit) {
         val taskRef = AtomicReference<ScheduledFuture<*>?>(null)
-        val future = executor.schedule({
+        val future = claimScheduler.schedule({
             taskRef.get()?.let { pendingJitterTasks.remove(it) }
             block()
         }, delayMs, TimeUnit.MILLISECONDS)
@@ -1479,7 +1561,7 @@ class SingularityEngine(
                     .coerceAtLeast(SingularityConfig.REPROBE_DELAY_MS)
                 failedIds[orderId] = System.currentTimeMillis() + delay
                 val reprobeEpoch = engineEpoch.get()
-                val fut = executor.schedule({
+                val fut = claimScheduler.schedule({
                     reprobeTimers.remove(orderId)
                     if (!isPaused.get() && engineEpoch.get() == reprobeEpoch &&
                         !claimedIds.contains(orderId) && !inFlight.contains(orderId)

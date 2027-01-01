@@ -465,4 +465,105 @@ class SingularitySafetyTest {
             stopServer()
         }
     }
+
+    @Test
+    fun claimTransportMaintenanceWarmsOnlyWhenEmptyAndRefreshesExpiringDns() {
+        val warmRequests = CopyOnWriteArrayList<String>()
+        val warmLatch = CountDownLatch(1)
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0)
+        val keepAliveSockets = CopyOnWriteArrayList<java.net.Socket>()
+        val acceptThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    keepAliveSockets.add(sock)
+                    Thread {
+                        try {
+                            val reader = sock.getInputStream().bufferedReader()
+                            val out = sock.getOutputStream()
+                            while (running.get() && !sock.isClosed) {
+                                val reqLine = reader.readLine() ?: break
+                                while (true) {
+                                    val h = reader.readLine() ?: break
+                                    if (h.isEmpty()) break
+                                }
+                                val parts = reqLine.split(' ')
+                                val method = parts.getOrElse(0) { "GET" }
+                                val target = parts.getOrElse(1) { "/" }
+                                if (target == "/pwa/app/buy") {
+                                    warmRequests.add("$method $target")
+                                    warmLatch.countDown()
+                                }
+                                val resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                                out.write(resp.toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val port = server.localPort
+
+        val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:$port", renderUrl = "")
+        try {
+            assertEquals(15L, SingularityEngine.H2_PING_INTERVAL_SEC)
+            assertEquals(20L, SingularityEngine.TRANSPORT_MAINT_INTERVAL_SEC)
+
+            // 1. Expiring DNS cache refreshes proactively without throwing
+            val dnsCalls = AtomicInteger(0)
+            val expiringDns = CachedDohDns(
+                ttlMs = 5_000L,
+                systemDns = object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        dnsCalls.incrementAndGet()
+                        return listOf(InetAddress.getByName("203.0.113.55"))
+                    }
+                }
+            )
+            expiringDns.lookup("exchange.example")
+            assertEquals(1, dnsCalls.get())
+            assertTrue(expiringDns.refreshIfExpiringSoon("exchange.example", withinMs = 10_000L))
+            assertEquals(2, dnsCalls.get())
+            assertFalse(expiringDns.refreshIfExpiringSoon("exchange.example", withinMs = 100L))
+            assertEquals(2, dnsCalls.get())
+
+            // 2. When paused, maintainClaimTransportOnce() makes 0 warmup HTTP requests
+            engine.token = "header.payload.signaturevalue"
+            engine.isPaused.set(true)
+            engine.maintainClaimTransportOnce()
+            Thread.sleep(50)
+            assertEquals(0, warmRequests.size)
+
+            // 3. When running and claimPool is empty (0 connections), it triggers one warmup HEAD
+            engine.isPaused.set(false)
+            assertEquals(0, engine.claimPool.connectionCount())
+            engine.maintainClaimTransportOnce()
+            assertTrue("Warmup HEAD did not fire on empty pool", warmLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(1, warmRequests.size)
+            assertEquals("HEAD /pwa/app/buy", warmRequests[0])
+
+            // Wait until connection enters claimPool, then verify maintenance does NOT spam requests
+            val poolDeadline = System.currentTimeMillis() + 2000L
+            while (engine.claimPool.connectionCount() == 0 && System.currentTimeMillis() < poolDeadline) {
+                Thread.sleep(10)
+            }
+            assertTrue("Warmup connection should stay pooled", engine.claimPool.connectionCount() >= 1)
+            engine.maintainClaimTransportOnce()
+            Thread.sleep(80)
+            assertEquals(1, warmRequests.size)
+        } finally {
+            running.set(false)
+            engine.shutdown()
+            for (s in keepAliveSockets) {
+                try { s.close() } catch (_: Exception) {}
+            }
+            try { server.close() } catch (_: Exception) {}
+            acceptThread.interrupt()
+        }
+    }
 }

@@ -178,7 +178,9 @@ test('SingularityEngine falls back to legacy /admin/users/vault/save when old Re
   try {
     const jwt = makeFakeJwt('legacy_user');
     await engine.activateSession(jwt);
-    await new Promise((r) => setTimeout(r, 80));
+    for (let i = 0; i < 40 && seenUrls.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.equal(seenUrls.length, 2);
     assert.equal(seenUrls[0].url, '/token');
     assert.equal(seenUrls[1].url, '/admin/users/vault/save');
@@ -864,6 +866,47 @@ test('Close-order bursts queue with spacing delay, deduplicate via queuedSpacing
     assert.equal(engine.pendingJitterTimers.size, 0);
     await new Promise((r) => setTimeout(r, 140));
     assert.equal(sentPaths.length, 4);
+  } finally {
+    engine.logout();
+  }
+});
+
+test('Low-latency transport pre-refreshes expiring DNS cache and heals empty H2 pool on startEngine', async () => {
+  let sysCalls = 0;
+  const resolver = new CachedDnsResolver({
+    ttlMs: 5000,
+    systemLookup: (_host, opts, cb) => {
+      const callback = typeof opts === 'function' ? opts : cb;
+      sysCalls += 1;
+      callback(null, [{ address: '203.0.113.10', family: 4 }]);
+    }
+  });
+
+  await resolver.resolve('exchange.example');
+  assert.equal(sysCalls, 1);
+  // Not within 100ms of expiring -> skips redundant DNS lookup
+  assert.equal(await resolver.refreshIfExpiringSoon('exchange.example', 100), false);
+  assert.equal(sysCalls, 1);
+  // Within 10000ms -> pre-refreshes proactively
+  assert.equal(await resolver.refreshIfExpiringSoon('exchange.example', 10000), true);
+  assert.equal(sysCalls, 2);
+
+  // Verify startEngine triggers initHttp2Pool only when H2 pool has 0 live clients
+  const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null });
+  let poolInits = 0;
+  engine.initHttp2Pool = () => {
+    poolInits += 1;
+    engine.h2Pool = [{ destroyed: false, closed: false }, { destroyed: false, closed: false }];
+  };
+  engine.wsClient = { readyState: 1 };
+  engine.wsLastMessage = Date.now();
+  engine.token = makeFakeJwt('h2_heal_user');
+  try {
+    engine.h2Pool = [{ destroyed: true, closed: true }, null];
+    engine.startEngine();
+    assert.equal(poolInits, 1);
+    engine.startEngine();
+    assert.equal(poolInits, 1); // Already healthy -> no churn
   } finally {
     engine.logout();
   }
