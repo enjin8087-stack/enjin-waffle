@@ -75,6 +75,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private lateinit var etMaxAmount: EditText
     private lateinit var btnApplyFilter: Button
     private lateinit var tvFilterFeedback: TextView
+    private lateinit var tvNoticeBanner: TextView
 
     private var customFilterMode = false
     private var currentSnapshot = SingularityStatusSnapshot()
@@ -178,6 +179,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         etMaxAmount = findViewById(R.id.etMaxAmount)
         btnApplyFilter = findViewById(R.id.btnApplyFilter)
         tvFilterFeedback = findViewById(R.id.tvFilterFeedback)
+        tvNoticeBanner = findViewById(R.id.tvNoticeBanner)
     }
 
     private fun applySafeAreaInsets() {
@@ -350,7 +352,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
                 }
                 borderSliderBar.translationX = 0f
             }
-            SliderHealth.CONNECTING, SliderHealth.HEALTHY -> {
+            SliderHealth.CONNECTING, SliderHealth.HEALTHY, SliderHealth.INFO -> {
                 borderSliderTrack.setBackgroundColor(0xFFEFF6FF.toInt())
                 borderSliderBar.setBackgroundColor(0xFF3B82F6.toInt())
                 val barW = (trackW * 0.34f).toInt().coerceAtLeast(60)
@@ -404,6 +406,17 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
 
     private val hideFeedbackRunnable = Runnable {
         tvFilterFeedback.visibility = View.GONE
+    }
+
+    private val hideNoticeBannerRunnable = Runnable {
+        tvNoticeBanner.visibility = View.GONE
+    }
+
+    private fun showInlineNotice(msg: String) {
+        tvNoticeBanner.text = msg
+        tvNoticeBanner.visibility = View.VISIBLE
+        tvNoticeBanner.removeCallbacks(hideNoticeBannerRunnable)
+        tvNoticeBanner.postDelayed(hideNoticeBannerRunnable, 4000L)
     }
 
     private fun renderSnapshot(snapshot: SingularityStatusSnapshot) {
@@ -547,10 +560,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             when (health) {
                 SliderHealth.IDLE -> updateBorderSlider(SliderHealth.IDLE)
                 SliderHealth.CONNECTING, SliderHealth.HEALTHY -> updateBorderSlider(SliderHealth.HEALTHY)
-                SliderHealth.WAIT -> {
-                    updateBorderSlider(SliderHealth.WAIT)
-                    showNoticePopup("Wait", message)
-                }
+                SliderHealth.INFO, SliderHealth.WAIT -> showInlineNotice(message)
                 SliderHealth.FATAL -> {
                     updateBorderSlider(SliderHealth.FATAL)
                     showNoticePopup("Contact Developer", message)

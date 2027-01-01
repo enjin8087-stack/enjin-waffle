@@ -1369,9 +1369,6 @@ export class SingularityEngine {
     const nowMs = Date.now();
     if (this.isPaused || (capturedEpoch !== null && capturedEpoch !== this.engineEpoch)) return false;
     if (this.minutePaceCooldownEnabled && nowMs < this.minutePaceUntil) return false;
-    if (nowMs < this.simultaneousCooldownUntil) return false;
-    if (nowMs < this.rateLimitCooldownUntil) return false;
-    if (nowMs < this.serverBackoffUntil) return false;
     if (this.activeProcessingCount >= this.maxProcessingCap) return false;
     if (this.maxSessionWins > 0 && this.sessionWinsCount >= this.maxSessionWins) {
       this.pauseEngine(`AUTO_STOP_${this.maxSessionWins}_WINS`);
@@ -1498,8 +1495,30 @@ export class SingularityEngine {
     if (wasQuarantined || this.isPaused) return;
 
     const lower = String(responseData || '').toLowerCase();
-    const isAuthErr = statusCode === 401 || statusCode === 403 || lower.includes('unauthorized') || lower.includes('token');
-    const isDebounce = statusCode === 429 && (body?.error === 'ERROR_DEBOUNCE' || lower.includes('processed'));
+    const errCode = String(body?.error || body?.code || '').toUpperCase();
+    const isAuthErr =
+      statusCode === 401 ||
+      statusCode === 403 ||
+      lower.includes('unauthorized') ||
+      lower.includes('invalid token') ||
+      lower.includes('jwt');
+    const isDebounce = statusCode === 429 && (errCode === 'ERROR_DEBOUNCE' || lower.includes('processed'));
+    const isTakenOrClosed = !isAuthErr && (
+      statusCode === 409 ||
+      errCode === 'ERROR_PAYOUT_ALREADY_ACCEPTED' ||
+      errCode === 'ERROR_PAYOUT_NOT_AVAILABLE' ||
+      errCode === 'ERROR_PAYOUT_ALREADY_TAKEN' ||
+      lower.includes('already accepted') ||
+      lower.includes('already taken') ||
+      lower.includes('accepted by another') ||
+      lower.includes('not available') ||
+      (statusCode === 400 && (
+        lower.includes('already') ||
+        lower.includes('taken') ||
+        lower.includes('accepted') ||
+        lower.includes('closed')
+      ))
+    );
 
     if (isDebounce) {
       const attempts = (this.debounceAttempts.get(orderId) || 0) + 1;
@@ -1519,35 +1538,56 @@ export class SingularityEngine {
       } else {
         this.failedIds.set(orderId, Date.now() + 30000);
         this.debounceAttempts.delete(orderId);
+        this.broadcastSse({
+          type: 'ENGINE_NOTICE',
+          health: 'INFO',
+          message: 'Payout already contested — moving to next.'
+        });
       }
       this.pivotToNextOrder(orderId);
+    } else if (isTakenOrClosed) {
+      if (this.reprobeTimers.has(orderId)) {
+        clearTimeout(this.reprobeTimers.get(orderId));
+        this.reprobeTimers.delete(orderId);
+      }
+      this.debounceAttempts.delete(orderId);
+      this.failedIds.set(orderId, Date.now() + 30000);
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'INFO',
+        message: 'Payout already accepted by another trader.'
+      });
+      this.pivotToNextOrder(orderId);
     } else if (statusCode === 429) {
-      // Non-debounce 429 means true server rate limit: engage global cooldown immediately
-      this.failedIds.set(orderId, Date.now() + 60000);
-      this.rateLimitCooldownUntil = Date.now() + this.rateLimitCooldownMs;
+      this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
-        health: 'WAIT',
-        message: 'Please wait 30 seconds. Activity is temporarily busy.'
+        health: 'INFO',
+        message: 'High activity — skipped payout and continuing.'
       });
+      this.pivotToNextOrder(orderId);
     } else if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
-      this.failedIds.set(orderId, Date.now() + 60000);
-      this.serverBackoffUntil = Date.now() + this.serverBackoffMs;
+      this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
-        health: 'WAIT',
-        message: 'Please wait 20 seconds while the service recovers.'
+        health: 'INFO',
+        message: 'Temporary server hiccup — continuing.'
       });
+      this.pivotToNextOrder(orderId);
     } else if (statusCode === 423 || lower.includes('first_n_amount')) {
       this.failedIds.set(orderId, Date.now() + 60000);
-      this.pivotToNextOrder(orderId);
-    } else if (statusCode === 424 || lower.includes('simultaneous')) {
-      this.failedIds.set(orderId, Date.now() + 60000);
-      this.simultaneousCooldownUntil = Date.now() + 15000;
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
-        health: 'WAIT',
-        message: 'Please wait 15 seconds. You already have an active payout in progress on your account.'
+        health: 'INFO',
+        message: 'Payout outside limit — skipped.'
+      });
+      this.pivotToNextOrder(orderId);
+    } else if (statusCode === 424 || lower.includes('simultaneous')) {
+      this.failedIds.set(orderId, Date.now() + 30000);
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'INFO',
+        message: 'Active payout slot busy — continuing.'
       });
       this.pivotToNextOrder(orderId);
     } else if (isAuthErr) {
@@ -1557,11 +1597,16 @@ export class SingularityEngine {
         this.pauseEngine('AUTH_FATAL');
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Your session could not be verified. Please contact the developer.' });
       } else {
-        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'WAIT', message: 'Please wait a moment while your session refreshes.' });
+        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Refreshing session...' });
         this.renewTokenOverlapping().catch(() => {});
       }
     } else {
       this.failedIds.set(orderId, Date.now() + 30000);
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'INFO',
+        message: 'Payout not accepted — moving to next.'
+      });
       this.pivotToNextOrder(orderId);
     }
 

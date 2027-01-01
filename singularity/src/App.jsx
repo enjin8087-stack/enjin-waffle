@@ -46,9 +46,11 @@ export default function App() {
   const [sliderPercent, setSliderPercent] = useState(22);
   const [sliderState, setSliderState] = useState('idle'); // 'idle' | 'live' | 'wait'
   const [sliderLabel, setSliderLabel] = useState('Ready');
+  const [bannerNotice, setBannerNotice] = useState('');
   const [noticeModal, setNoticeModal] = useState(null); // { title, message } | null
 
   useEffect(() => {
+    let bannerTimer = null;
     const unsubscribe = engineClient.subscribe(
       (event) => {
         if (event.status) {
@@ -57,10 +59,12 @@ export default function App() {
             setSliderPercent(22);
             setSliderState('idle');
             setSliderLabel('Ready');
+            setBannerNotice('');
           }
         }
         if (event.type === 'CLAIM_SUCCESS') {
           audio.playWin();
+          setBannerNotice('');
         }
         if (event.type === 'ENGINE_NOTICE') {
           if (event.health === 'IDLE') {
@@ -71,11 +75,15 @@ export default function App() {
             setSliderPercent(100);
             setSliderState('live');
             setSliderLabel('Active');
+          } else if (event.health === 'INFO') {
+            // Non-blocking notification only: never pause process or lock slider
+            setBannerNotice(event.message || 'Payout not accepted — continuing.');
+            if (bannerTimer) clearTimeout(bannerTimer);
+            bannerTimer = setTimeout(() => setBannerNotice(''), 4000);
           } else if (event.health === 'WAIT') {
-            setSliderPercent(50);
-            setSliderState('wait');
-            setSliderLabel('Wait');
-            setNoticeModal({ title: 'Wait', message: event.message || 'Please wait while connection settles.' });
+            setBannerNotice(event.message || 'Refreshing connection...');
+            if (bannerTimer) clearTimeout(bannerTimer);
+            bannerTimer = setTimeout(() => setBannerNotice(''), 4000);
           } else if (event.health === 'FATAL') {
             setSliderPercent(50);
             setSliderState('wait');
@@ -91,7 +99,10 @@ export default function App() {
         setEngineOnline(connected);
       }
     );
-    return unsubscribe;
+    return () => {
+      if (bannerTimer) clearTimeout(bannerTimer);
+      unsubscribe();
+    };
   }, []);
 
   const handleLogin = async (e) => {
@@ -402,6 +413,12 @@ export default function App() {
                   />
                   <button type="submit" className="sg-apply-btn">Apply</button>
                 </form>
+              )}
+
+              {bannerNotice && (
+                <div className="sg-inline-notice" role="status" aria-live="polite">
+                  {bannerNotice}
+                </div>
               )}
             </div>
           </section>

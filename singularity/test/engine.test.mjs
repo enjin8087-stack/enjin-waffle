@@ -298,41 +298,56 @@ test('CachedDnsResolver caches IPv4 records, avoids repeated lookups, and invali
   assert.equal(sysCalls, 2);
 });
 
-test('Rate-limit (429), overload (503), safe 423 discard, and per-minute budget protect servers', () => {
+test('Non-fatal payout rejections emit INFO notifications and keep running without blocking', () => {
   const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null });
   engine.initHttp2Pool = () => {};
   engine.initWebSocket = () => {};
   engine.h2Pool = [{ destroyed: false, closed: false, request: () => { throw new Error('stub'); } }];
   engine.token = makeFakeJwt('rate_guard_user');
   engine.isPaused = false;
-  engine.maxClaimsPerMinute = 3;
-  engine.minClaimSpacingMs = 100;
+  engine.maxClaimsPerMinute = 5;
+  engine.minClaimSpacingMs = 0;
 
-  // Non-debounce 429 engages 30s global cooldown without tripping fatal error breaker
-  engine.handleClaimResponse('order-aaaaaaaa', 25000, 429, JSON.stringify({ error: 'TOO_MANY_REQUESTS' }), 10, false);
-  assert.ok(engine.rateLimitCooldownUntil > Date.now());
+  const notices = [];
+  engine.sseClients.add({
+    write(chunk) {
+      if (chunk.startsWith('data: ')) {
+        try {
+          const parsed = JSON.parse(chunk.slice(6).trim());
+          if (parsed.type === 'ENGINE_NOTICE') notices.push(parsed);
+        } catch {}
+      }
+    }
+  });
+
+  // Accepted by another trader (409 / body message) -> INFO notice, no pause, next order allowed
+  engine.handleClaimResponse('order-taken001', 25000, 409, JSON.stringify({ error: 'ERROR_PAYOUT_ALREADY_ACCEPTED' }), 10, false);
   assert.equal(engine.isPaused, false);
   assert.equal(engine.consecutiveErrors, 0);
-  assert.equal(engine.dispatchClaimSingleBuffer('order-bbbbbbbb', 25000, engine.engineEpoch), false);
+  assert.equal(notices[notices.length - 1].health, 'INFO');
+  assert.match(notices[notices.length - 1].message, /accepted by another/i);
+  assert.equal(engine.dispatchClaimSingleBuffer('order-next0001', 25000, engine.engineEpoch), true);
+  engine.inFlight.clear();
 
-  // Reset rateLimitCooldownUntil and test 503 overload backoff
-  engine.rateLimitCooldownUntil = 0;
-  engine.handleClaimResponse('order-bbbbbbbb', 25000, 503, 'Service Unavailable', 10, false);
-  assert.ok(engine.serverBackoffUntil > Date.now());
+  // 424 simultaneous -> INFO notice only, does NOT block next order for 15s
+  engine.handleClaimResponse('order-simul001', 25000, 424, JSON.stringify({ message: 'simultaneous order' }), 10, false);
   assert.equal(engine.isPaused, false);
   assert.equal(engine.consecutiveErrors, 0);
-  assert.equal(engine.dispatchClaimSingleBuffer('order-cccccccc', 25000, engine.engineEpoch), false);
+  assert.equal(notices[notices.length - 1].health, 'INFO');
+  assert.equal(engine.dispatchClaimSingleBuffer('order-next0002', 25000, engine.engineEpoch), true);
+  engine.inFlight.clear();
 
-  // 423 limit does not trip error breaker
-  engine.serverBackoffUntil = 0;
-  engine.handleClaimResponse('order-cccccccc', 25000, 423, JSON.stringify({ error: 'ERROR_PAYOUT_FIRST_N_AMOUNT_FIAT_EXCEEDED' }), 10, false);
+  // Non-debounce 429 & 503 & 423 -> INFO notice only, never pause engine
+  engine.handleClaimResponse('order-rate0001', 25000, 429, JSON.stringify({ error: 'TOO_MANY_REQUESTS' }), 10, false);
+  engine.handleClaimResponse('order-srv00001', 25000, 503, 'Service Unavailable', 10, false);
+  engine.handleClaimResponse('order-lim00001', 25000, 423, JSON.stringify({ error: 'ERROR_PAYOUT_FIRST_N_AMOUNT_FIAT_EXCEEDED' }), 10, false);
+  assert.equal(engine.isPaused, false);
   assert.equal(engine.consecutiveErrors, 0);
-  assert.ok(engine.failedIds.has('order-cccccccc'));
+  assert.ok(engine.failedIds.has('order-lim00001'));
 
-  // Sliding 60s budget caps dispatches once maxClaimsPerMinute (3) is reached
+  // Sliding 60s budget caps dispatches once maxClaimsPerMinute (5) is reached
   const now = Date.now();
-  engine.recentClaimTimestamps = [now - 1000, now - 500, now - 200];
-  engine.lastClaimDispatchTime = now - 1000;
+  engine.recentClaimTimestamps = [now - 1000, now - 800, now - 600, now - 400, now - 200];
   assert.equal(engine.dispatchClaimSingleBuffer('order-dddddddd', 25000, engine.engineEpoch), false);
 });
 

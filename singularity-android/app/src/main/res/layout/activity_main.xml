@@ -185,7 +185,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
-                        android:text="Local device execution • v1.0.9"
+                        android:text="Local device execution • v1.0.10"
                         android:textColor="@color/sg_muted"
                         android:textSize="12sp" />
 
@@ -572,6 +572,21 @@
                             android:layout_marginTop="8dp"
                             android:textColor="@color/sg_live_text"
                             android:textSize="12sp"
+                            android:textStyle="bold"
+                            android:visibility="gone" />
+
+                        <TextView
+                            android:id="@+id/tvNoticeBanner"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:background="@drawable/bg_status_standby"
+                            android:paddingStart="12dp"
+                            android:paddingEnd="12dp"
+                            android:paddingTop="6dp"
+                            android:paddingBottom="6dp"
+                            android:textColor="@color/sg_warn_text"
+                            android:textSize="11.5sp"
                             android:textStyle="bold"
                             android:visibility="gone" />
                     </LinearLayout>

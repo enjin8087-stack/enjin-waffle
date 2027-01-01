@@ -151,6 +151,24 @@ class SingularityForegroundService : Service() {
             } catch (_: Exception) {}
         }
 
+        fun postNoticeUpdate(context: Context, message: String) {
+            if (!isServiceRunning) return
+            try {
+                ensureNotificationChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val snap = SingularityRuntime.engine.getStatusSnapshot()
+                val notif = NotificationCompat.Builder(context, LIVE_CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle("Singularity • Live (${snap.sessionWinsCount}/${snap.maxSessionWins})")
+                    .setContentText(message)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .build()
+                nm.notify(LIVE_NOTIFICATION_ID, notif)
+            } catch (_: Exception) {}
+        }
+
         fun postWinNotification(context: Context, fiatAmount: Double, latencyMs: Long) {
             try {
                 ensureNotificationChannels(context)

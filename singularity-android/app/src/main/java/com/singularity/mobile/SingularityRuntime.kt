@@ -86,8 +86,13 @@ object SingularityRuntime : SingularityEngine.Listener {
     }
 
     override fun onEngineNotice(health: SliderHealth, message: String) {
-        if (health == SliderHealth.FATAL) {
-            appContext?.let { SingularityForegroundService.stop(it) }
+        val ctx = appContext
+        if (ctx != null) {
+            if (health == SliderHealth.FATAL) {
+                SingularityForegroundService.stop(ctx)
+            } else if (health == SliderHealth.INFO || health == SliderHealth.WAIT) {
+                SingularityForegroundService.postNoticeUpdate(ctx, message)
+            }
         }
         uiListener?.onEngineNotice(health, message)
     }

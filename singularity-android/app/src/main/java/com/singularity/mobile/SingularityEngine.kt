@@ -67,6 +67,7 @@ enum class SliderHealth {
     IDLE,
     CONNECTING,
     HEALTHY,
+    INFO,
     WAIT,
     FATAL
 }
@@ -747,7 +748,7 @@ class SingularityEngine(
                     wsBFailures.incrementAndGet()
                 }
                 if (!isPaused.get() && !wsAConnected.get() && !wsBConnected.get()) {
-                    listener?.onEngineNotice(SliderHealth.WAIT, "Please wait a moment while the connection reconnects.")
+                    listener?.onEngineNotice(SliderHealth.INFO, "Reconnecting live connection...")
                 }
                 notifySnapshot()
                 scheduleSocketReconnect(slot)
@@ -959,9 +960,6 @@ class SingularityEngine(
         if (isPaused.get() || capturedEpoch != engineEpoch.get()) return false
         val now = System.currentTimeMillis()
         if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return false
-        if (now < simultaneousCooldownUntilMs.get()) return false
-        if (now < rateLimitCooldownUntilMs.get()) return false
-        if (now < serverBackoffUntilMs.get()) return false
         if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return false
         if (sessionWinsCount.get() >= SingularityConfig.MAX_SESSION_WINS) {
             stopEngine()
@@ -1069,8 +1067,29 @@ class SingularityEngine(
 
         val bodyJson = try { JSONObject(respText) } catch (_: Exception) { null }
         val lower = respText.lowercase()
-        val isAuthErr = status == 401 || status == 403 || lower.contains("unauthorized") || lower.contains("token")
-        val isDebounce = status == 429 && (bodyJson?.optString("error") == "ERROR_DEBOUNCE" || lower.contains("processed"))
+        val errCode = (bodyJson?.optString("error") ?: bodyJson?.optString("code") ?: "").uppercase()
+        val isAuthErr = status == 401 ||
+            status == 403 ||
+            lower.contains("unauthorized") ||
+            lower.contains("invalid token") ||
+            lower.contains("jwt")
+        val isDebounce = status == 429 && (errCode == "ERROR_DEBOUNCE" || lower.contains("processed"))
+        val isTakenOrClosed = !isAuthErr && (
+            status == 409 ||
+            errCode == "ERROR_PAYOUT_ALREADY_ACCEPTED" ||
+            errCode == "ERROR_PAYOUT_NOT_AVAILABLE" ||
+            errCode == "ERROR_PAYOUT_ALREADY_TAKEN" ||
+            lower.contains("already accepted") ||
+            lower.contains("already taken") ||
+            lower.contains("accepted by another") ||
+            lower.contains("not available") ||
+            (status == 400 && (
+                lower.contains("already") ||
+                lower.contains("taken") ||
+                lower.contains("accepted") ||
+                lower.contains("closed")
+            ))
+        )
 
         if (isDebounce) {
             val attempts = (debounceAttempts[orderId] ?: 0) + 1
@@ -1092,32 +1111,30 @@ class SingularityEngine(
             } else {
                 failedIds[orderId] = System.currentTimeMillis() + 30_000L
                 debounceAttempts.remove(orderId)
+                listener?.onEngineNotice(SliderHealth.INFO, "Payout already contested — moving to next.")
             }
             pivotToNextOrder(orderId)
+        } else if (isTakenOrClosed) {
+            reprobeTimers.remove(orderId)?.cancel(false)
+            debounceAttempts.remove(orderId)
+            failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "Payout already accepted by another trader.")
+            pivotToNextOrder(orderId)
         } else if (status == 429) {
-            failedIds[orderId] = System.currentTimeMillis() + 60_000L
-            rateLimitCooldownUntilMs.set(System.currentTimeMillis() + SingularityConfig.RATE_LIMIT_COOLDOWN_MS)
-            listener?.onEngineNotice(
-                SliderHealth.WAIT,
-                "Please wait 30 seconds. Activity is temporarily busy."
-            )
+            failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "High activity — skipped payout and continuing.")
+            pivotToNextOrder(orderId)
         } else if (status == 502 || status == 503 || status == 504) {
-            failedIds[orderId] = System.currentTimeMillis() + 60_000L
-            serverBackoffUntilMs.set(System.currentTimeMillis() + SingularityConfig.SERVER_BACKOFF_MS)
-            listener?.onEngineNotice(
-                SliderHealth.WAIT,
-                "Please wait 20 seconds while the service recovers."
-            )
+            failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "Temporary server hiccup — continuing.")
+            pivotToNextOrder(orderId)
         } else if (status == 423 || lower.contains("first_n_amount")) {
             failedIds[orderId] = System.currentTimeMillis() + 60_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "Payout outside limit — skipped.")
             pivotToNextOrder(orderId)
         } else if (status == 424 || lower.contains("simultaneous")) {
-            failedIds[orderId] = System.currentTimeMillis() + 60_000L
-            simultaneousCooldownUntilMs.set(System.currentTimeMillis() + 15_000L)
-            listener?.onEngineNotice(
-                SliderHealth.WAIT,
-                "Please wait 15 seconds. You already have an active payout in progress on your account."
-            )
+            failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "Active payout slot busy — continuing.")
             pivotToNextOrder(orderId)
         } else if (isAuthErr) {
             val errCount = consecutiveErrors.incrementAndGet()
@@ -1126,11 +1143,12 @@ class SingularityEngine(
                 stopEngine()
                 listener?.onEngineNotice(SliderHealth.FATAL, "Your session could not be verified. Please contact the developer.")
             } else {
-                listener?.onEngineNotice(SliderHealth.WAIT, "Please wait a moment while your session refreshes.")
+                listener?.onEngineNotice(SliderHealth.INFO, "Refreshing session...")
                 executor.execute { renewTokenOverlapping() }
             }
         } else {
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "Payout not accepted — moving to next.")
             pivotToNextOrder(orderId)
         }
 
