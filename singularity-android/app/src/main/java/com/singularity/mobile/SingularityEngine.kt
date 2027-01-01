@@ -1294,12 +1294,14 @@ class SingularityEngine(
         } else if (isAuthErr) {
             val errCount = consecutiveErrors.incrementAndGet()
             failedIds[orderId] = System.currentTimeMillis() + 20_000L
-            if (errCount >= 4 || username.isNullOrBlank() || password.isNullOrBlank()) {
+            if (errCount >= 4) {
                 stopEngine()
                 listener?.onEngineNotice(SliderHealth.FATAL, "Your session could not be verified. Please contact the developer.")
-            } else {
+            } else if (!username.isNullOrBlank() && !password.isNullOrBlank()) {
                 listener?.onEngineNotice(SliderHealth.INFO, "Refreshing session...")
                 executor.execute { renewTokenOverlapping() }
+            } else {
+                listener?.onEngineNotice(SliderHealth.INFO, "Session verification warning ($errCount/4) — continuing.")
             }
         } else {
             failedIds[orderId] = System.currentTimeMillis() + 30_000L

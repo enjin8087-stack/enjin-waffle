@@ -202,4 +202,40 @@ class SingularitySafetyTest {
             engine.shutdown()
         }
     }
+
+    @Test
+    fun tokenOnlyAuthErrorsDoNotPauseUntilFourthConsecutiveFailure() {
+        val engine = SingularityEngine(renderUrl = "")
+        val notices = mutableListOf<Pair<SliderHealth, String>>()
+        engine.listener = object : SingularityEngine.Listener {
+            override fun onSnapshot(snapshot: SingularityStatusSnapshot) {}
+            override fun onOrderArrived(orderId: String, fiatAmount: Double) {}
+            override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {}
+            override fun onAuthExpired(message: String) {}
+            override fun onEngineNotice(health: SliderHealth, message: String) {
+                notices.add(health to message)
+            }
+        }
+        try {
+            engine.token = "header.payload.signaturevalue"
+            engine.isPaused.set(false)
+
+            // Errors 1..3 on token-only session must emit INFO and keep engine active
+            for (i in 1..3) {
+                val code = if (i % 2 == 1) 401 else 403
+                engine.handleClaimHttpResponse("order-auth00$i", 25000.0, code, """{"error":"Unauthorized"}""", 10L, false)
+                assertFalse("Engine paused early on auth error #$i", engine.isPaused.get())
+                assertEquals(i, engine.consecutiveErrors.get())
+                assertEquals(SliderHealth.INFO, notices.last().first)
+            }
+
+            // Error 4 triggers FATAL and pauses engine
+            engine.handleClaimHttpResponse("order-auth004", 25000.0, 401, """{"error":"Unauthorized"}""", 10L, false)
+            assertTrue(engine.isPaused.get())
+            assertEquals(4, engine.consecutiveErrors.get())
+            assertEquals(SliderHealth.FATAL, notices.last().first)
+        } finally {
+            engine.shutdown()
+        }
+    }
 }
