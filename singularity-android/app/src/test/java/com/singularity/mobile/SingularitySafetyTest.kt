@@ -6,6 +6,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class SingularitySafetyTest {
@@ -236,6 +241,219 @@ class SingularitySafetyTest {
             assertEquals(SliderHealth.FATAL, notices.last().first)
         } finally {
             engine.shutdown()
+        }
+    }
+
+    @Test
+    fun processingSlotDeadlinesExpireAfter30MinutesAndSettleOldest() {
+        val engine = SingularityEngine(renderUrl = "")
+        try {
+            engine.token = "header.payload.signaturevalue"
+            engine.isPaused.set(false)
+            engine.updateFilter(paceEnabled = false)
+
+            assertEquals(1_800_000L, SingularityEngine.PROCESSING_SLOT_TTL_MS)
+
+            // 200/201 wins populate activeProcessingDeadlines and cap at 3/3
+            engine.handleClaimHttpResponse("order-ttl-001", 20000.0, 200, "{}", 5L, false)
+            engine.handleClaimHttpResponse("order-ttl-002", 20000.0, 201, "{}", 5L, false)
+            engine.handleClaimHttpResponse("order-ttl-003", 20000.0, 200, "{}", 5L, false)
+            assertEquals(3, engine.getStatusSnapshot().activeProcessingCount)
+            assertEquals(3, engine.activeProcessingDeadlines.size)
+            assertFalse(engine.dispatchClaim("order-ttl-004", 20000.0, engine.engineEpoch.get()))
+
+            // OrderSettled removes the oldest slot
+            engine.handleWsRaw("""{"type":"PAYOUT_CONFIRMED","data":{}}""", null)
+            assertEquals(2, engine.getStatusSnapshot().activeProcessingCount)
+            assertEquals("order-ttl-002", engine.activeProcessingDeadlines.first().first)
+
+            // Refill to 3/3 and verify 30-minute TTL expiry prevents permanent lock
+            engine.handleClaimHttpResponse("order-ttl-004", 20000.0, 200, "{}", 5L, false)
+            assertEquals(3, engine.getStatusSnapshot().activeProcessingCount)
+            val futurePastTtl = System.currentTimeMillis() + SingularityEngine.PROCESSING_SLOT_TTL_MS + 10_000L
+            assertEquals(0, engine.pruneExpiredProcessingSlots(futurePastTtl))
+            assertEquals(0, engine.getStatusSnapshot().activeProcessingCount)
+
+            // logout() clears any remaining slots
+            engine.handleClaimHttpResponse("order-ttl-005", 20000.0, 200, "{}", 5L, false)
+            assertEquals(1, engine.getStatusSnapshot().activeProcessingCount)
+            engine.logout()
+            assertEquals(0, engine.getStatusSnapshot().activeProcessingCount)
+            assertTrue(engine.activeProcessingDeadlines.isEmpty())
+        } finally {
+            engine.shutdown()
+        }
+    }
+
+    private fun startLocalTestServer(
+        onRequest: (method: String, target: String) -> Pair<Int, String>
+    ): Pair<Int, () -> Unit> {
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val thread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val reqLine = reader.readLine() ?: return@use
+                            var contentLength = 0
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                                if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                                    contentLength = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                                }
+                            }
+                            if (contentLength > 0) {
+                                val buf = CharArray(contentLength)
+                                var readTotal = 0
+                                while (readTotal < contentLength) {
+                                    val r = reader.read(buf, readTotal, contentLength - readTotal)
+                                    if (r < 0) break
+                                    readTotal += r
+                                }
+                            }
+                            val parts = reqLine.split(' ')
+                            val method = parts.getOrElse(0) { "GET" }
+                            val target = parts.getOrElse(1) { "/" }
+                            val (code, body) = onRequest(method, target)
+                            val bodyBytes = if (method.equals("HEAD", ignoreCase = true)) ByteArray(0) else body.toByteArray(Charsets.UTF_8)
+                            val resp = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                            val out = s.getOutputStream()
+                            out.write(resp.toByteArray(Charsets.UTF_8))
+                            if (bodyBytes.isNotEmpty()) {
+                                out.write(bodyBytes)
+                            }
+                            out.flush()
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        return server.localPort to {
+            running.set(false)
+            try { server.close() } catch (_: Exception) {}
+            thread.interrupt()
+        }
+    }
+
+    @Test
+    fun staleWsDetectionAt25sAndSnapshotGuardOnlyWhenWsDown() {
+        assertEquals(25_000L, SingularityEngine.WS_STALE_THRESHOLD_MS)
+        assertEquals(10L, SingularityEngine.WS_HEALTH_CHECK_INTERVAL_SEC)
+        assertEquals(30_000L, SingularityEngine.SNAPSHOT_DEBOUNCE_MS)
+
+        val snapshotRequests = CopyOnWriteArrayList<String>()
+        val snapshotLatch = CountDownLatch(1)
+        val (port, stopServer) = startLocalTestServer { method, target ->
+            if (target.contains("/payouts")) {
+                snapshotRequests.add("$method $target")
+                snapshotLatch.countDown()
+                200 to """{"data":[{"id":"ord-snap-0001","status":"NEW","fiatAmount":32000}]}"""
+            } else {
+                200 to ""
+            }
+        }
+
+        val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:$port", renderUrl = "")
+        val arrived = CopyOnWriteArrayList<String>()
+        val arrivedLatch = CountDownLatch(1)
+        engine.listener = object : SingularityEngine.Listener {
+            override fun onSnapshot(snapshot: SingularityStatusSnapshot) {}
+            override fun onOrderArrived(orderId: String, fiatAmount: Double) {
+                arrived.add(orderId)
+                arrivedLatch.countDown()
+            }
+            override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {}
+            override fun onAuthExpired(message: String) {}
+            override fun onEngineNotice(health: SliderHealth, message: String) {}
+        }
+        try {
+            engine.token = "header.payload.signaturevalue"
+            val baseTime = 1_700_000_000_000L
+            engine.wsLastMessageMs.set(baseTime)
+            assertFalse(engine.isWebSocketStale(baseTime + 25_000L))
+            assertTrue(engine.isWebSocketStale(baseTime + 25_001L))
+
+            // When WS is healthy, startEngine() + snapshot guard must make 0 REST calls
+            engine.wsAConnected.set(true)
+            engine.startEngine()
+            assertFalse(engine.fetchInitialMarketSnapshotIfWsDown(baseTime))
+            assertEquals(0, snapshotRequests.size)
+
+            // When WS is down, one-shot GET /payouts/new?limit=20&offset=0 is allowed once (debounced >= 30s)
+            engine.wsAConnected.set(false)
+            engine.wsBConnected.set(false)
+            assertTrue(engine.fetchInitialMarketSnapshotIfWsDown(baseTime))
+            assertTrue("Snapshot request did not fire", snapshotLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("Snapshot order did not arrive", arrivedLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(1, snapshotRequests.size)
+            assertEquals("GET /api/trade-api/trader-cabinet-pwa/payouts/new?limit=20&offset=0", snapshotRequests[0])
+            assertTrue(arrived.contains("ord-snap-0001"))
+
+            // Debounced within 30s
+            assertFalse(engine.fetchInitialMarketSnapshotIfWsDown(baseTime + 15_000L))
+            // Wait for in-flight snapshot task to clear its guard, then verify >= 30s is allowed
+            val deadline = System.currentTimeMillis() + 2000L
+            while (engine.isFetchingSnapshot.get() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertTrue(engine.fetchInitialMarketSnapshotIfWsDown(baseTime + 30_000L))
+        } finally {
+            engine.shutdown()
+            stopServer()
+        }
+    }
+
+    @Test
+    fun closeOrderBurstQueuesInsteadOfDroppingAndClearsOnStop() {
+        val claimRequests = CopyOnWriteArrayList<String>()
+        val twoClaimsLatch = CountDownLatch(2)
+        val (port, stopServer) = startLocalTestServer { _, target ->
+            claimRequests.add(target.substringBefore('?'))
+            twoClaimsLatch.countDown()
+            200 to "{}"
+        }
+
+        val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:$port", renderUrl = "")
+        try {
+            engine.token = "header.payload.signaturevalue"
+            engine.isPaused.set(false)
+            engine.wsAConnected.set(true)
+            engine.minClaimSpacingMs = 100L
+            engine.updateFilter(paceEnabled = false)
+
+            val epoch = engine.engineEpoch.get()
+            assertTrue(engine.dispatchClaim("order-burst001", 25000.0, epoch))
+            // Second order arrives immediately (< 100ms spacing): queued instead of dropped
+            assertFalse(engine.dispatchClaim("order-burst002", 25000.0, epoch))
+            assertTrue(engine.queuedSpacingIds.contains("order-burst002"))
+            val tasksAfterQueue = engine.pendingJitterTasks.size
+            assertTrue(tasksAfterQueue >= 1)
+
+            // Duplicate call for same orderId is deduplicated
+            assertFalse(engine.dispatchClaim("order-burst002", 25000.0, epoch))
+            assertEquals(tasksAfterQueue, engine.pendingJitterTasks.size)
+
+            assertTrue("Queued burst order was not dispatched", twoClaimsLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(claimRequests.contains("/api/trade-api/trader-cabinet-pwa/payouts/order-burst001/accept"))
+            assertTrue(claimRequests.contains("/api/trade-api/trader-cabinet-pwa/payouts/order-burst002/accept"))
+            assertFalse(engine.queuedSpacingIds.contains("order-burst002"))
+
+            // stopEngine() clears queuedSpacingIds and cancels pendingJitterTasks
+            engine.lastClaimDispatchMs.set(System.currentTimeMillis())
+            assertFalse(engine.dispatchClaim("order-burst003", 25000.0, epoch))
+            assertTrue(engine.queuedSpacingIds.contains("order-burst003"))
+            engine.stopEngine()
+            assertTrue(engine.queuedSpacingIds.isEmpty())
+            assertTrue(engine.pendingJitterTasks.isEmpty())
+        } finally {
+            engine.shutdown()
+            stopServer()
         }
     }
 }

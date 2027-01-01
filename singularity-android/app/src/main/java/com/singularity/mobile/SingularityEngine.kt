@@ -13,6 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -28,6 +29,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.min
@@ -85,6 +87,13 @@ class SingularityEngine(
     private val renderEndpoint: String = SingularityConfig.RENDER_TOKEN_ENDPOINT,
     private val renderKey: String = SingularityConfig.RENDER_RELAY_KEY
 ) {
+    internal companion object {
+        const val PROCESSING_SLOT_TTL_MS = 1_800_000L
+        const val WS_STALE_THRESHOLD_MS = 25_000L
+        const val WS_HEALTH_CHECK_INTERVAL_SEC = 10L
+        const val SNAPSHOT_DEBOUNCE_MS = 30_000L
+    }
+
     interface Listener {
         fun onSnapshot(snapshot: SingularityStatusSnapshot)
         fun onOrderArrived(orderId: String, fiatAmount: Double)
@@ -133,6 +142,8 @@ class SingularityEngine(
     private val isShutdown = AtomicBoolean(false)
     private val lastH2WarmMs = AtomicLong(0L)
     private val isH2Warming = AtomicBoolean(false)
+    internal val lastSnapshotFetchMs = AtomicLong(0L)
+    internal val isFetchingSnapshot = AtomicBoolean(false)
 
     @Volatile var listener: Listener? = null
 
@@ -164,6 +175,7 @@ class SingularityEngine(
     private val claimsToday = AtomicInteger(0)
     private val sessionWinsCount = AtomicInteger(0)
     private val activeProcessingCount = AtomicInteger(0)
+    internal val activeProcessingDeadlines = ArrayDeque<Pair<String, Long>>()
     internal val consecutiveErrors = AtomicInteger(0)
     @Volatile private var totalFiatClaimed = 0.0
 
@@ -175,16 +187,17 @@ class SingularityEngine(
     private val quarantinedInFlight = ConcurrentHashMap<String, Int>()
     private val debounceAttempts = ConcurrentHashMap<String, Int>()
     internal val reprobeTimers = ConcurrentHashMap<String, ScheduledFuture<*>>()
-    private val pendingJitterTasks = Collections.newSetFromMap(ConcurrentHashMap<ScheduledFuture<*>, Boolean>())
+    internal val pendingJitterTasks = Collections.newSetFromMap(ConcurrentHashMap<ScheduledFuture<*>, Boolean>())
+    internal val queuedSpacingIds = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     @Volatile private var wsA: WebSocket? = null
     @Volatile private var wsB: WebSocket? = null
-    private val wsAConnected = AtomicBoolean(false)
-    private val wsBConnected = AtomicBoolean(false)
+    internal val wsAConnected = AtomicBoolean(false)
+    internal val wsBConnected = AtomicBoolean(false)
     private val wsAFailures = AtomicInteger(0)
     private val wsBFailures = AtomicInteger(0)
     private val isReauthenticatingWs = AtomicBoolean(false)
-    private val wsLastMessageMs = AtomicLong(System.currentTimeMillis())
+    internal val wsLastMessageMs = AtomicLong(System.currentTimeMillis())
 
     @Volatile private var wsReconnectTaskA: ScheduledFuture<*>? = null
     @Volatile private var wsReconnectTaskB: ScheduledFuture<*>? = null
@@ -202,12 +215,17 @@ class SingularityEngine(
     init {
         startRenderKeepalive()
         pacerTickTask = executor.scheduleAtFixedRate({
+            val now = System.currentTimeMillis()
             var shouldNotify = false
             val paceUntil = minutePaceUntilMs.get()
             if (paceUntil > 0L) {
-                if (System.currentTimeMillis() >= paceUntil) {
+                if (now >= paceUntil) {
                     minutePaceUntilMs.set(0L)
                 }
+                shouldNotify = true
+            }
+            val prevActive = activeProcessingCount.get()
+            if (pruneExpiredProcessingSlots(now) != prevActive) {
                 shouldNotify = true
             }
             if (!isPaused.get()) {
@@ -220,10 +238,29 @@ class SingularityEngine(
         }, 1, 1, TimeUnit.SECONDS)
     }
 
+    private fun pruneExpiredProcessingSlotsLocked(now: Long): Int {
+        val it = activeProcessingDeadlines.iterator()
+        while (it.hasNext()) {
+            if (it.next().second <= now) {
+                it.remove()
+            }
+        }
+        return activeProcessingDeadlines.size
+    }
+
+    internal fun pruneExpiredProcessingSlots(now: Long = System.currentTimeMillis()): Int {
+        synchronized(activeProcessingDeadlines) {
+            val size = pruneExpiredProcessingSlotsLocked(now)
+            activeProcessingCount.set(size)
+            return size
+        }
+    }
+
     fun getStatusSnapshot(): SingularityStatusSnapshot {
         val now = System.currentTimeMillis()
         val paceLeftMs = (minutePaceUntilMs.get() - now).coerceAtLeast(0L)
         val paceSec = if (paceLeftMs > 0L) ((paceLeftMs + 999L) / 1000L).toInt() else 0
+        val currentActive = pruneExpiredProcessingSlots(now)
         return SingularityStatusSnapshot(
             authenticated = !token.isNullOrBlank(),
             username = if (!token.isNullOrBlank()) (username ?: "Trader") else null,
@@ -238,7 +275,7 @@ class SingularityEngine(
             sessionWinsCount = sessionWinsCount.get(),
             maxSessionWins = SingularityConfig.MAX_SESSION_WINS,
             totalFiatClaimed = totalFiatClaimed,
-            activeProcessingCount = activeProcessingCount.get(),
+            activeProcessingCount = currentActive,
             maxProcessingCap = SingularityConfig.MAX_PROCESSING_CAP,
             currentReflexMs = if (isPaused.get()) 0L else lastReflexMs.get().coerceAtLeast(SingularityConfig.JITTER_MIN_MS),
             jitterMinMs = SingularityConfig.JITTER_MIN_MS,
@@ -371,7 +408,10 @@ class SingularityEngine(
         claimsToday.set(0)
         sessionWinsCount.set(0)
         totalFiatClaimed = 0.0
-        activeProcessingCount.set(0)
+        synchronized(activeProcessingDeadlines) {
+            activeProcessingDeadlines.clear()
+            activeProcessingCount.set(0)
+        }
         consecutiveErrors.set(0)
         minutePaceUntilMs.set(0L)
 
@@ -473,6 +513,7 @@ class SingularityEngine(
             if (wsUp) "Active" else "Connecting..."
         )
         notifySnapshot()
+        fetchInitialMarketSnapshotIfWsDown()
         evaluateBufferedOrders()
         return getStatusSnapshot()
     }
@@ -485,6 +526,7 @@ class SingularityEngine(
             future.cancel(false)
         }
         pendingJitterTasks.clear()
+        queuedSpacingIds.clear()
         for ((_, future) in reprobeTimers) {
             future.cancel(false)
         }
@@ -553,7 +595,11 @@ class SingularityEngine(
         claimsToday.set(0)
         sessionWinsCount.set(0)
         totalFiatClaimed = 0.0
-        activeProcessingCount.set(0)
+        synchronized(activeProcessingDeadlines) {
+            activeProcessingDeadlines.clear()
+            activeProcessingCount.set(0)
+        }
+        lastSnapshotFetchMs.set(0L)
         consecutiveErrors.set(0)
         minutePaceUntilMs.set(0L)
         simultaneousCooldownUntilMs.set(0L)
@@ -714,19 +760,132 @@ class SingularityEngine(
         }
     }
 
+    internal fun isWebSocketStale(now: Long = System.currentTimeMillis()): Boolean {
+        return now - wsLastMessageMs.get() > WS_STALE_THRESHOLD_MS
+    }
+
     private fun initWebSockets() {
         closeWebSockets()
         if (token.isNullOrBlank()) return
+        wsLastMessageMs.set(System.currentTimeMillis())
         connectSocketSlot("A")
         if (SingularityConfig.DUAL_WEBSOCKET_ENABLED) {
             wsLaunchBTask = executor.schedule({ connectSocketSlot("B") }, 800L + Random.nextLong(0, 400L), TimeUnit.MILLISECONDS)
         }
         wsHealthTask = executor.scheduleAtFixedRate({
             if (token.isNullOrBlank()) return@scheduleAtFixedRate
-            if (System.currentTimeMillis() - wsLastMessageMs.get() > 120_000L) {
+            if (isWebSocketStale()) {
                 initWebSockets()
             }
-        }, 30, 30, TimeUnit.SECONDS)
+        }, WS_HEALTH_CHECK_INTERVAL_SEC, WS_HEALTH_CHECK_INTERVAL_SEC, TimeUnit.SECONDS)
+    }
+
+    internal fun fetchInitialMarketSnapshotIfWsDown(now: Long = System.currentTimeMillis()): Boolean {
+        if (wsAConnected.get() || wsBConnected.get()) return false
+        val tok = token
+        if (isShutdown.get() || isPaused.get() || tok.isNullOrBlank()) return false
+        val prev = lastSnapshotFetchMs.get()
+        if (prev > 0L && now - prev < SNAPSHOT_DEBOUNCE_MS) return false
+        if (!isFetchingSnapshot.compareAndSet(false, true)) return false
+        if (!lastSnapshotFetchMs.compareAndSet(prev, now)) {
+            isFetchingSnapshot.set(false)
+            return false
+        }
+
+        val ep = engineEpoch.get()
+        try {
+            executor.execute {
+                try {
+                    if (isShutdown.get() || isPaused.get() || engineEpoch.get() != ep ||
+                        wsAConnected.get() || wsBConnected.get()
+                    ) {
+                        return@execute
+                    }
+                    val path = "/api/trade-api/trader-cabinet-pwa/payouts/new?limit=20&offset=0"
+                    val reqBuilder = Request.Builder()
+                        .url("$targetOrigin$path")
+                        .get()
+                        .header("Authorization", "Bearer $tok")
+                        .header("Accept", "application/json, text/plain, */*")
+                        .header("Accept-Language", "en-US,en;q=0.9")
+                        .header("Origin", targetOrigin)
+                        .header("Referer", "$targetOrigin/pwa/app/buy")
+                        .header("User-Agent", SingularityConfig.BROWSER_UA)
+                        .header("sec-ch-ua", SingularityConfig.SEC_CH_UA)
+                        .header("sec-ch-ua-mobile", "?1")
+                        .header("sec-ch-ua-platform", "\"Android\"")
+                        .header("sec-fetch-dest", "empty")
+                        .header("sec-fetch-mode", "cors")
+                        .header("sec-fetch-site", "same-origin")
+                    cookies?.let { reqBuilder.header("Cookie", it) }
+                    httpClient.newCall(reqBuilder.build()).execute().use { res ->
+                        if (!res.isSuccessful) return@execute
+                        val body = res.body?.string().orEmpty()
+                        if (body.isBlank() || isPaused.get() || engineEpoch.get() != ep) return@execute
+                        ingestMarketSnapshotResponse(body)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    isFetchingSnapshot.set(false)
+                }
+            }
+        } catch (_: Exception) {
+            isFetchingSnapshot.set(false)
+            return false
+        }
+        return true
+    }
+
+    private fun extractSnapshotArray(root: JSONObject): JSONArray? {
+        for (key in listOf("data", "items", "payouts", "rows", "results", "content", "list")) {
+            root.optJSONArray(key)?.let { return it }
+        }
+        for (containerKey in listOf("data", "payload", "result", "response")) {
+            val nested = root.optJSONObject(containerKey) ?: continue
+            for (key in listOf("items", "payouts", "rows", "results", "content", "list", "data")) {
+                nested.optJSONArray(key)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    internal fun ingestMarketSnapshotResponse(body: String) {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return
+        val items = try {
+            if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                extractSnapshotArray(JSONObject(trimmed))
+            }
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        for (i in 0 until items.length()) {
+            val rawItem = items.optJSONObject(i) ?: continue
+            val item = rawItem.optJSONObject("payout") ?: rawItem
+            val status = item.optString("status", rawItem.optString("status", "")).trim().uppercase()
+            if (status.isNotEmpty() && status != "NEW") continue
+
+            val orderId = item.optString("payoutId", "").ifEmpty {
+                item.optString("id", "").ifEmpty {
+                    rawItem.optString("payoutId", "").ifEmpty { rawItem.optString("id", "") }
+                }
+            }
+            val fiatAmount = listOf(
+                item.optDouble("fiatAmount", 0.0),
+                item.optDouble("buyAmount", 0.0),
+                item.optDouble("amount", 0.0),
+                rawItem.optDouble("fiatAmount", 0.0),
+                rawItem.optDouble("buyAmount", 0.0),
+                rawItem.optDouble("amount", 0.0)
+            ).firstOrNull { !it.isNaN() && it > 0.0 } ?: 0.0
+
+            if (orderId.isNotEmpty() && fiatAmount > 0.0) {
+                processIncomingOrder(orderId, fiatAmount)
+            }
+        }
     }
 
     internal fun warmHttp2ConnectionAsync(force: Boolean = false) {
@@ -925,62 +1084,81 @@ class SingularityEngine(
                 pivotToNextOrder(evt.id)
             }
             WsEvent.OrderSettled -> {
-                activeProcessingCount.updateAndGet { c -> if (c > 0) c - 1 else 0 }
+                synchronized(activeProcessingDeadlines) {
+                    pruneExpiredProcessingSlotsLocked(System.currentTimeMillis())
+                    if (activeProcessingDeadlines.isNotEmpty()) {
+                        activeProcessingDeadlines.removeFirst()
+                    }
+                    activeProcessingCount.set(activeProcessingDeadlines.size)
+                }
                 notifySnapshot()
             }
             is WsEvent.OrderNew -> {
-                if (inFlight.contains(evt.id) || claimedIds.contains(evt.id) || quarantinedInFlight.containsKey(evt.id)) {
-                    return
+                processIncomingOrder(evt.id, evt.fiatAmount)
+            }
+        }
+    }
+
+    private fun schedulePendingJitterTask(delayMs: Long, block: () -> Unit) {
+        val taskRef = AtomicReference<ScheduledFuture<*>?>(null)
+        val future = executor.schedule({
+            taskRef.get()?.let { pendingJitterTasks.remove(it) }
+            block()
+        }, delayMs, TimeUnit.MILLISECONDS)
+        taskRef.set(future)
+        if (!future.isDone) {
+            pendingJitterTasks.add(future)
+        }
+    }
+
+    private fun processIncomingOrder(orderId: String, fiatAmount: Double) {
+        if (inFlight.contains(orderId) || claimedIds.contains(orderId) || quarantinedInFlight.containsKey(orderId)) {
+            return
+        }
+        synchronized(seenPayoutIds) {
+            if (!seenPayoutIds.add(orderId)) return
+            if (seenPayoutIds.size > 500) {
+                val it = seenPayoutIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
                 }
-                synchronized(seenPayoutIds) {
-                    if (!seenPayoutIds.add(evt.id)) return
-                    if (seenPayoutIds.size > 500) {
-                        val it = seenPayoutIds.iterator()
-                        if (it.hasNext()) {
-                            it.next()
-                            it.remove()
-                        }
+            }
+        }
+        val now = System.currentTimeMillis()
+        synchronized(recentOrders) {
+            recentOrders[orderId] = BufferedOrder(orderId, fiatAmount, now)
+            if (recentOrders.size > 25) {
+                val it = recentOrders.keys.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+
+        if (!isPaused.get()) {
+            listener?.onOrderArrived(orderId, fiatAmount)
+        }
+
+        if (isPaused.get() || !isAmountInFilter(fiatAmount)) return
+        if (pruneExpiredProcessingSlots(now) >= SingularityConfig.MAX_PROCESSING_CAP) return
+        if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return
+        if (now < simultaneousCooldownUntilMs.get() || now < rateLimitCooldownUntilMs.get() || now < serverBackoffUntilMs.get()) return
+
+        val ep = engineEpoch.get()
+        val delayMs = generateReflexDelayMs()
+        if (delayMs <= 0L) {
+            dispatchClaim(orderId, fiatAmount, ep)
+        } else {
+            schedulePendingJitterTask(delayMs) {
+                if (!isPaused.get() && engineEpoch.get() == ep &&
+                    !claimedIds.contains(orderId) && !inFlight.contains(orderId)
+                ) {
+                    val failExp = failedIds[orderId]
+                    if (failExp == null || System.currentTimeMillis() >= failExp) {
+                        dispatchClaim(orderId, fiatAmount, ep)
                     }
-                }
-                synchronized(recentOrders) {
-                    recentOrders[evt.id] = BufferedOrder(evt.id, evt.fiatAmount, System.currentTimeMillis())
-                    if (recentOrders.size > 25) {
-                        val it = recentOrders.keys.iterator()
-                        if (it.hasNext()) {
-                            it.next()
-                            it.remove()
-                        }
-                    }
-                }
-
-                if (!isPaused.get()) {
-                    listener?.onOrderArrived(evt.id, evt.fiatAmount)
-                }
-
-                if (isPaused.get() || !isAmountInFilter(evt.fiatAmount)) return
-                if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return
-                val now = System.currentTimeMillis()
-                if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return
-                if (now < simultaneousCooldownUntilMs.get() || now < rateLimitCooldownUntilMs.get() || now < serverBackoffUntilMs.get()) return
-
-                val ep = engineEpoch.get()
-                val delayMs = generateReflexDelayMs()
-                if (delayMs <= 0L) {
-                    dispatchClaim(evt.id, evt.fiatAmount, ep)
-                } else {
-                    lateinit var taskRef: ScheduledFuture<*>
-                    taskRef = executor.schedule({
-                        pendingJitterTasks.remove(taskRef)
-                        if (!isPaused.get() && engineEpoch.get() == ep &&
-                            !claimedIds.contains(evt.id) && !inFlight.contains(evt.id)
-                        ) {
-                            val failExp = failedIds[evt.id]
-                            if (failExp == null || System.currentTimeMillis() >= failExp) {
-                                dispatchClaim(evt.id, evt.fiatAmount, ep)
-                            }
-                        }
-                    }, delayMs, TimeUnit.MILLISECONDS)
-                    pendingJitterTasks.add(taskRef)
                 }
             }
         }
@@ -1011,11 +1189,11 @@ class SingularityEngine(
 
     private fun evaluateBufferedOrders() {
         if (isPaused.get() || token.isNullOrBlank()) return
-        if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return
-        if (minutePaceCooldownEnabled && System.currentTimeMillis() < minutePaceUntilMs.get()) return
+        val now = System.currentTimeMillis()
+        if (pruneExpiredProcessingSlots(now) >= SingularityConfig.MAX_PROCESSING_CAP) return
+        if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return
 
         val snapshotList = synchronized(recentOrders) { recentOrders.values.toList().reversed() }
-        val now = System.currentTimeMillis()
         val ep = engineEpoch.get()
 
         for (ord in snapshotList) {
@@ -1061,18 +1239,15 @@ class SingularityEngine(
                 reprobeTimers.remove(contestedId)?.cancel(false)
                 debounceAttempts.remove(contestedId)
                 val elapsedSinceLast = now - lastClaimDispatchMs.get()
-                if (elapsedSinceLast in 0 until minClaimSpacingMs) {
+                if (minClaimSpacingMs > 0L && elapsedSinceLast in 0 until minClaimSpacingMs) {
                     val waitMs = (minClaimSpacingMs - elapsedSinceLast + 1L).coerceAtLeast(1L)
-                    lateinit var taskRef: ScheduledFuture<*>
-                    taskRef = executor.schedule({
-                        pendingJitterTasks.remove(taskRef)
+                    schedulePendingJitterTask(waitMs) {
                         if (!isPaused.get() && engineEpoch.get() == ep &&
                             !claimedIds.contains(ord.id) && !inFlight.contains(ord.id)
                         ) {
                             dispatchClaim(ord.id, ord.fiatAmount, ep)
                         }
-                    }, waitMs, TimeUnit.MILLISECONDS)
-                    pendingJitterTasks.add(taskRef)
+                    }
                 } else {
                     dispatchClaim(ord.id, ord.fiatAmount, ep)
                 }
@@ -1103,13 +1278,30 @@ class SingularityEngine(
         return reqBuilder.build()
     }
 
+    private fun queueSpacingDispatch(orderId: String, fiatAmount: Double, capturedEpoch: Int, elapsedMs: Long) {
+        if (!queuedSpacingIds.add(orderId)) return
+        val safeElapsed = elapsedMs.coerceIn(0L, minClaimSpacingMs)
+        val waitMs = (minClaimSpacingMs - safeElapsed) + Random.nextLong(2L, 9L)
+        schedulePendingJitterTask(waitMs) {
+            queuedSpacingIds.remove(orderId)
+            if (!isPaused.get() && engineEpoch.get() == capturedEpoch &&
+                !claimedIds.contains(orderId) && !inFlight.contains(orderId)
+            ) {
+                val failExpiry = failedIds[orderId]
+                if (failExpiry == null || System.currentTimeMillis() >= failExpiry) {
+                    dispatchClaim(orderId, fiatAmount, capturedEpoch)
+                }
+            }
+        }
+    }
+
     internal fun dispatchClaim(orderId: String, fiatAmount: Double, capturedEpoch: Int): Boolean {
         val tok = token ?: return false
         if (isPaused.get() || capturedEpoch != engineEpoch.get()) return false
         val now = System.currentTimeMillis()
         if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return false
         if (now < simultaneousCooldownUntilMs.get() || now < rateLimitCooldownUntilMs.get() || now < serverBackoffUntilMs.get()) return false
-        if (activeProcessingCount.get() >= SingularityConfig.MAX_PROCESSING_CAP) return false
+        if (pruneExpiredProcessingSlots(now) >= SingularityConfig.MAX_PROCESSING_CAP) return false
         if (sessionWinsCount.get() >= SingularityConfig.MAX_SESSION_WINS) {
             stopEngine()
             return false
@@ -1125,7 +1317,11 @@ class SingularityEngine(
         if (SingularityProtocol.isForbiddenExchangePath(reqPath)) return false
 
         val prevDispatch = lastClaimDispatchMs.get()
-        if (now - prevDispatch < minClaimSpacingMs) return false
+        val elapsed = now - prevDispatch
+        if (minClaimSpacingMs > 0L && elapsed < minClaimSpacingMs) {
+            queueSpacingDispatch(orderId, fiatAmount, capturedEpoch, elapsed)
+            return false
+        }
 
         if (maxClaimsPerMinute > 0) {
             synchronized(recentClaimTimestamps) {
@@ -1139,6 +1335,10 @@ class SingularityEngine(
         if (!inFlight.add(orderId)) return false
         if (!lastClaimDispatchMs.compareAndSet(prevDispatch, now)) {
             inFlight.remove(orderId)
+            val raceElapsed = (System.currentTimeMillis() - lastClaimDispatchMs.get()).coerceAtLeast(0L)
+            if (minClaimSpacingMs > 0L && raceElapsed < minClaimSpacingMs) {
+                queueSpacingDispatch(orderId, fiatAmount, capturedEpoch, raceElapsed)
+            }
             return false
         }
 
@@ -1192,6 +1392,7 @@ class SingularityEngine(
         if (status == 200 || status == 201) {
             reprobeTimers.remove(orderId)?.cancel(false)
             debounceAttempts.remove(orderId)
+            queuedSpacingIds.remove(orderId)
             claimedIds.add(orderId)
             failedIds.remove(orderId)
             recentOrders.remove(orderId)
@@ -1200,7 +1401,12 @@ class SingularityEngine(
             val wins = sessionWinsCount.incrementAndGet()
             totalFiatClaimed += fiatAmount
             consecutiveErrors.set(0)
-            activeProcessingCount.incrementAndGet()
+            val winNow = System.currentTimeMillis()
+            synchronized(activeProcessingDeadlines) {
+                pruneExpiredProcessingSlotsLocked(winNow)
+                activeProcessingDeadlines.addLast(orderId to (winNow + PROCESSING_SLOT_TTL_MS))
+                activeProcessingCount.set(activeProcessingDeadlines.size)
+            }
 
             if (minutePaceCooldownEnabled) {
                 minutePaceUntilMs.set(System.currentTimeMillis() + SingularityConfig.MINUTE_PACE_DURATION_MS)
