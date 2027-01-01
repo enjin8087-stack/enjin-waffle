@@ -16,6 +16,7 @@ import {
   buildSecChUaHeaders,
   parseSetCookieHeader
 } from '../engine/singularity-engine.mjs';
+import { ENGINE_TUNING_DEFAULTS } from '../engine/default-config.mjs';
 
 const require = createRequire(import.meta.url);
 const { checkAndApplyUpdates, computeBundleSha256 } = require('../electron/updater.cjs');
@@ -613,4 +614,252 @@ test('parseSetCookieHeader strips cookie attributes and auth pauses only after 4
   engine.handleClaimResponse('ord-auth0004', 25000, 401, JSON.stringify({ error: 'unauthorized' }), 15, false);
   assert.equal(engine.isPaused, true);
   assert.equal(engine.consecutiveErrors, 4);
+});
+
+test('Auto-expiring 30-min processing slots unblock cap after TTL, settle oldest, and clear on logout', () => {
+  const engine = new SingularityEngine({
+    port: 0,
+    renderUrl: '',
+    sessionFile: null,
+    minClaimSpacingMs: 0
+  });
+  engine.h2Pool = [{
+    destroyed: false,
+    closed: false,
+    request: () => ({ setTimeout: () => {}, end: () => {}, on: () => {} })
+  }];
+  engine.token = makeFakeJwt('ttl_slot_user');
+  engine.isPaused = false;
+  engine.maxSessionWins = 10;
+  engine.minutePaceCooldownEnabled = false;
+
+  // Win 3 orders -> fills maxProcessingCap (3) with 30-min (1800_000ms) deadlines
+  const tBefore = Date.now();
+  for (let i = 1; i <= 3; i += 1) {
+    engine.handleClaimResponse(`ord-win0000${i}`, 15000, 200, '{}', 12, false);
+  }
+  assert.equal(engine.activeProcessingDeadlines.length, 3);
+  assert.equal(engine.activeProcessingCount, 3);
+  for (const slot of engine.activeProcessingDeadlines) {
+    assert.ok(slot.expiresAt >= tBefore + 1800_000 - 100);
+    assert.ok(slot.expiresAt <= Date.now() + 1800_000 + 100);
+  }
+
+  // Cap of 3 blocks a 4th dispatch
+  assert.equal(engine.dispatchClaimSingleBuffer('ord-blocked01', 15000, engine.engineEpoch), false);
+
+  // Settlement event removes matching/oldest slot without leaving permanent lock
+  engine.processWebSocketNotification(JSON.stringify({
+    type: 'PAYOUT_COMPLETED',
+    data: JSON.stringify({ status: 'COMPLETED', payoutId: 'ord-unknown99' })
+  }), 'A');
+  assert.equal(engine.activeProcessingCount, 2);
+  assert.deepEqual(
+    engine.activeProcessingDeadlines.map((s) => s.orderId),
+    ['ord-win00002', 'ord-win00003']
+  );
+
+  // Expiring a slot past 30-min TTL automatically frees capacity via pruneExpiredProcessingSlots
+  engine.activeProcessingDeadlines[0].expiresAt = Date.now() - 1;
+  assert.equal(engine.pruneExpiredProcessingSlots(), 1);
+  assert.equal(engine.activeProcessingCount, 1);
+  assert.equal(engine.dispatchClaimSingleBuffer('ord-unblocked1', 15000, engine.engineEpoch), true);
+  engine.inFlight.clear();
+
+  // Logout clears all active processing deadlines
+  engine.logout();
+  assert.equal(engine.activeProcessingDeadlines.length, 0);
+  assert.equal(engine.activeProcessingCount, 0);
+});
+
+test('OTA default-config.mjs ships canonical tuning and restoreSessionFromDisk keeps humanJitterEnabled active', () => {
+  assert.deepEqual(ENGINE_TUNING_DEFAULTS, {
+    reprobeDelayMs: 145,
+    reprobeJitterMaxMs: 16,
+    humanJitterEnabled: true,
+    jitterMinMs: 15,
+    jitterMaxMs: 45,
+    dualWebSocketEnabled: false,
+    h2PoolSize: 2,
+    minClaimSpacingMs: 100,
+    maxClaimsPerMinute: 45
+  });
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'singularity-ota-restore-'));
+  const sessionFile = path.join(tempDir, 'session.json');
+  fs.writeFileSync(sessionFile, JSON.stringify({
+    token: makeFakeJwt('legacy_jitter_user'),
+    username: 'legacy_jitter_user',
+    tokenExpiry: Date.now() + 3600_000,
+    minAmount: 10000,
+    maxAmount: 100000,
+    humanJitterEnabled: false
+  }), 'utf8');
+
+  const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile });
+  engine.initHttp2Pool = () => {};
+  engine.initWebSocket = () => {};
+
+  try {
+    assert.equal(engine.restoreSessionFromDisk(), true);
+    assert.equal(engine.humanJitterEnabled, true);
+    assert.equal(engine.jitterMinMs, 15);
+    assert.equal(engine.jitterMaxMs, 45);
+    const delay = engine.generateReflexDelay();
+    assert.ok(delay >= 15 && delay <= 45, `Expected restored reflex delay in [15, 45], got ${delay}`);
+  } finally {
+    engine.logout();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Fast 25s stale-WS detection and zero-load one-shot snapshot ONLY when WS is down', async () => {
+  const snapshotCalls = [];
+  const mockExchange = http.createServer((req, res) => {
+    snapshotCalls.push({ method: req.method, url: req.url });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      data: [
+        { id: 'ord-snap00001', status: 'NEW', fiatAmount: 25000 },
+        { id: 'ord-snap00002', status: 'PROCESSING', fiatAmount: 25000 }
+      ]
+    }));
+  });
+  await new Promise((resolve) => mockExchange.listen(0, '127.0.0.1', resolve));
+  const exchangePort = mockExchange.address().port;
+
+  // Path guard remains strict when WS is healthy, and only allows /payouts/new when !isWsHealthy
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/payouts/new?limit=20&offset=0'), true);
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/payouts/new?limit=20&offset=0', { isWsHealthy: true }), true);
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/payouts/new?limit=20&offset=0', { isWsHealthy: false }), false);
+  assert.equal(isForbiddenExchangePath('/api/trade-api/trader-cabinet-pwa/balance', { isWsHealthy: false }), true);
+
+  const engine = new SingularityEngine({
+    port: 0,
+    targetOrigin: `http://127.0.0.1:${exchangePort}`,
+    renderUrl: '',
+    sessionFile: null,
+    humanJitterEnabled: false,
+    jitterMinMs: 0,
+    jitterMaxMs: 0,
+    wsHealthCheckIntervalMs: 25
+  });
+  engine.initHttp2Pool = () => {};
+  engine.token = makeFakeJwt('ws_stale_user');
+
+  const dispatched = [];
+  engine.dispatchClaimSingleBuffer = (orderId, fiatAmount) => {
+    dispatched.push({ orderId, fiatAmount });
+    return true;
+  };
+
+  try {
+    assert.equal(engine.wsHealthCheckIntervalMs, 25);
+    assert.equal(engine.wsStaleThresholdMs, 25000);
+    assert.equal(new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null }).wsHealthCheckIntervalMs, 10000);
+
+    // 1. Healthy WS: 0 REST calls on startEngine() or direct fetchInitialMarketSnapshot()
+    engine.wsClient = { readyState: 1, close: () => {} };
+    engine.wsLastMessage = Date.now();
+    assert.equal(engine.isWsHealthy(), true);
+    engine.startEngine();
+    const healthySkip = await engine.fetchInitialMarketSnapshot();
+    assert.equal(healthySkip.skipped, 'ws_healthy');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(snapshotCalls.length, 0);
+
+    // 2. Stale WS (>25s silent) is detected as unhealthy and wsHealthTimer triggers reconnect
+    engine.wsLastMessage = Date.now() - 26000;
+    assert.equal(engine.isWsHealthy(), false);
+
+    let reconnectTriggered = 0;
+    const origInitWs = engine.initWebSocket.bind(engine);
+    engine.connectSocketSlot = () => {};
+    origInitWs();
+    engine.initWebSocket = () => {
+      reconnectTriggered += 1;
+      clearInterval(engine.wsHealthTimer);
+    };
+    engine.wsLastMessage = Date.now() - 26000;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(reconnectTriggered >= 1, 'Expected 25s stale threshold to trigger WS reconnect');
+
+    // 3. WS down: startEngine() performs exactly 1 one-shot snapshot & debounces subsequent starts
+    engine.wsClient = null;
+    engine.lastSnapshotFetchAt = 0;
+    engine.startEngine();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(snapshotCalls.length, 1);
+    assert.equal(snapshotCalls[0].url, '/api/trade-api/trader-cabinet-pwa/payouts/new?limit=20&offset=0');
+    assert.deepEqual(dispatched, [{ orderId: 'ord-snap00001', fiatAmount: 25000 }]);
+
+    // Debounced on immediate second startEngine() -> still 1 total REST call
+    engine.startEngine();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(snapshotCalls.length, 1);
+  } finally {
+    engine.logout();
+    await new Promise((resolve) => mockExchange.close(resolve));
+  }
+});
+
+test('Close-order bursts queue with spacing delay, deduplicate via queuedSpacingIds, and re-check guards', async () => {
+  const engine = new SingularityEngine({
+    port: 0,
+    renderUrl: '',
+    sessionFile: null,
+    minClaimSpacingMs: 100
+  });
+  const sentPaths = [];
+  engine.h2Pool = [{
+    destroyed: false,
+    closed: false,
+    request: (headers) => {
+      sentPaths.push(headers[':path']);
+      return { setTimeout: () => {}, end: () => {}, on: () => {} };
+    }
+  }];
+  engine.token = makeFakeJwt('burst_queue_user');
+  engine.isPaused = false;
+
+  try {
+    // 1. Order A dispatches immediately; Orders B (duplicate twice) and C arrive within <100ms
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0001', 20000, engine.engineEpoch), true);
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0002', 20000, engine.engineEpoch), false);
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0002', 20000, engine.engineEpoch), false);
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0003', 20000, engine.engineEpoch), false);
+
+    assert.equal(sentPaths.length, 1);
+    assert.equal(engine.queuedSpacingIds.has('ord-burst0002'), true);
+    assert.equal(engine.queuedSpacingIds.has('ord-burst0003'), true);
+    assert.equal(engine.pendingJitterTimers.size, 2); // Deduplicated ord-burst0002
+
+    // Wait for B (after ~105ms) and C (re-queued for ~105ms later) to drain cleanly
+    await new Promise((r) => setTimeout(r, 270));
+    assert.equal(sentPaths.length, 3);
+    assert.equal(engine.queuedSpacingIds.size, 0);
+    engine.inFlight.clear();
+
+    // 2. Guards: pauseEngine clears queuedSpacingIds & pendingJitterTimers; failed/claimed orders do not fire
+    engine.lastClaimDispatchTime = 0;
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0004', 20000, engine.engineEpoch), true);
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0005', 20000, engine.engineEpoch), false);
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0006', 20000, engine.engineEpoch), false);
+    engine.claimedIds.add('ord-burst0005');
+    engine.failedIds.set('ord-burst0006', Date.now() + 10000);
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(sentPaths.length, 4); // Neither claimed nor failed queued order fired
+
+    // pauseEngine cancels pending spacing queue
+    engine.lastClaimDispatchTime = Date.now();
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-burst0007', 20000, engine.engineEpoch), false);
+    assert.equal(engine.queuedSpacingIds.has('ord-burst0007'), true);
+    engine.pauseEngine('USER_STOP');
+    assert.equal(engine.queuedSpacingIds.size, 0);
+    assert.equal(engine.pendingJitterTimers.size, 0);
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(sentPaths.length, 4);
+  } finally {
+    engine.logout();
+  }
 });

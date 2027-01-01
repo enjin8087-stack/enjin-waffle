@@ -12,6 +12,13 @@ import {
   RENDER_RELAY_KEY,
   SINGULARITY_CONFIG
 } from '../config.js';
+import { ENGINE_TUNING_DEFAULTS } from './default-config.mjs';
+
+const EFFECTIVE_CONFIG = Object.freeze({
+  ...SINGULARITY_CONFIG,
+  ...ENGINE_TUNING_DEFAULTS
+});
+const PROCESSING_SLOT_TTL_MS = 1800_000;
 
 try {
   dns.setDefaultResultOrder('ipv4first');
@@ -38,11 +45,21 @@ export function selectStableDesktopUserAgent(seed = `${os.hostname()}-${os.platf
   return DESKTOP_UA_POOL[hashSeed(seed) % DESKTOP_UA_POOL.length];
 }
 
-export function isForbiddenExchangePath(urlOrPath) {
+export function isForbiddenExchangePath(urlOrPath, { isWsHealthy = true } = {}) {
   const s = String(urlOrPath || '').toLowerCase();
   if (!s) return false;
   if (s.includes('/api/login') || s.includes('/sock/topic/notification')) return false;
   if (s.includes('/payouts/') && s.includes('/accept')) return false;
+  if (
+    !isWsHealthy &&
+    s.includes('/payouts/new') &&
+    !s.includes('/balance') &&
+    !s.includes('/transactions') &&
+    !s.includes('/cabinet') &&
+    !s.includes('/history')
+  ) {
+    return false;
+  }
   return (
     s.includes('/payouts') ||
     s.includes('/balance') ||
@@ -415,37 +432,38 @@ export class SingularityEngine {
     // Engine execution & filter state
     this.isPaused = true;
     this.engineEpoch = 1;
-    this.minAmount = SINGULARITY_CONFIG.defaultMinAmount;
-    this.maxAmount = SINGULARITY_CONFIG.defaultMaxAmount;
-    this.maxProcessingCap = SINGULARITY_CONFIG.maxProcessingCap;
-    this.maxSessionWins = SINGULARITY_CONFIG.maxSessionWins;
-    this.maxDebounceAttempts = SINGULARITY_CONFIG.maxDebounceAttempts;
-    this.reprobeDelayMs = Number(options.reprobeDelayMs ?? SINGULARITY_CONFIG.reprobeDelayMs ?? 145);
-    this.reprobeJitterMaxMs = Number(options.reprobeJitterMaxMs ?? SINGULARITY_CONFIG.reprobeJitterMaxMs ?? 16);
-    this.minutePaceCooldownEnabled = SINGULARITY_CONFIG.minutePaceCooldownEnabled;
-    this.minutePaceDurationMs = SINGULARITY_CONFIG.minutePaceDurationMs;
+    this.minAmount = EFFECTIVE_CONFIG.defaultMinAmount;
+    this.maxAmount = EFFECTIVE_CONFIG.defaultMaxAmount;
+    this.maxProcessingCap = EFFECTIVE_CONFIG.maxProcessingCap;
+    this.processingSlotTtlMs = Math.max(1000, Number(options.processingSlotTtlMs ?? PROCESSING_SLOT_TTL_MS));
+    this.maxSessionWins = EFFECTIVE_CONFIG.maxSessionWins;
+    this.maxDebounceAttempts = EFFECTIVE_CONFIG.maxDebounceAttempts;
+    this.reprobeDelayMs = Number(options.reprobeDelayMs ?? EFFECTIVE_CONFIG.reprobeDelayMs);
+    this.reprobeJitterMaxMs = Number(options.reprobeJitterMaxMs ?? EFFECTIVE_CONFIG.reprobeJitterMaxMs);
+    this.minutePaceCooldownEnabled = EFFECTIVE_CONFIG.minutePaceCooldownEnabled;
+    this.minutePaceDurationMs = EFFECTIVE_CONFIG.minutePaceDurationMs;
     this.humanJitterEnabled = typeof options.humanJitterEnabled === 'boolean'
       ? options.humanJitterEnabled
-      : SINGULARITY_CONFIG.humanJitterEnabled;
-    this.jitterMinMs = Number(options.jitterMinMs ?? SINGULARITY_CONFIG.jitterMinMs);
-    this.jitterMaxMs = Number(options.jitterMaxMs ?? SINGULARITY_CONFIG.jitterMaxMs);
+      : EFFECTIVE_CONFIG.humanJitterEnabled;
+    this.jitterMinMs = Number(options.jitterMinMs ?? EFFECTIVE_CONFIG.jitterMinMs);
+    this.jitterMaxMs = Number(options.jitterMaxMs ?? EFFECTIVE_CONFIG.jitterMaxMs);
     this.dualWebSocketEnabled = typeof options.dualWebSocketEnabled === 'boolean'
       ? options.dualWebSocketEnabled
-      : Boolean(SINGULARITY_CONFIG.dualWebSocketEnabled);
-    this.h2PoolSize = Math.max(1, Number(options.h2PoolSize ?? SINGULARITY_CONFIG.h2PoolSize ?? 2));
-    this.minClaimSpacingMs = Math.max(0, Number(options.minClaimSpacingMs ?? SINGULARITY_CONFIG.minClaimSpacingMs ?? 100));
-    this.maxClaimsPerMinute = Math.max(1, Number(options.maxClaimsPerMinute ?? SINGULARITY_CONFIG.maxClaimsPerMinute ?? 45));
-    this.rateLimitCooldownMs = Math.max(5000, Number(options.rateLimitCooldownMs ?? SINGULARITY_CONFIG.rateLimitCooldownMs ?? 30000));
-    this.serverBackoffMs = Math.max(5000, Number(options.serverBackoffMs ?? SINGULARITY_CONFIG.serverBackoffMs ?? 20000));
+      : Boolean(EFFECTIVE_CONFIG.dualWebSocketEnabled);
+    this.h2PoolSize = Math.max(1, Number(options.h2PoolSize ?? EFFECTIVE_CONFIG.h2PoolSize));
+    this.minClaimSpacingMs = Math.max(0, Number(options.minClaimSpacingMs ?? EFFECTIVE_CONFIG.minClaimSpacingMs));
+    this.maxClaimsPerMinute = Math.max(1, Number(options.maxClaimsPerMinute ?? EFFECTIVE_CONFIG.maxClaimsPerMinute));
+    this.rateLimitCooldownMs = Math.max(5000, Number(options.rateLimitCooldownMs ?? EFFECTIVE_CONFIG.rateLimitCooldownMs ?? 30000));
+    this.serverBackoffMs = Math.max(5000, Number(options.serverBackoffMs ?? EFFECTIVE_CONFIG.serverBackoffMs ?? 20000));
     this.deviceDispersionMs = hashSeed(`${os.hostname()}-${process.pid}`) % 15;
     this.userAgent = options.userAgent || BROWSER_UA;
-    this.dnsResolver = options.dnsResolver || new CachedDnsResolver({ ttlMs: SINGULARITY_CONFIG.dnsCacheTtlMs });
+    this.dnsResolver = options.dnsResolver || new CachedDnsResolver({ ttlMs: EFFECTIVE_CONFIG.dnsCacheTtlMs });
 
     // Counters & guards
     this.claimsToday = 0;
     this.sessionWinsCount = 0;
     this.totalFiatClaimed = 0;
-    this.activeProcessingCount = 0;
+    this.activeProcessingDeadlines = [];
     this.consecutiveErrors = 0;
     this.maxConsecutiveErrors = 4;
     this.minutePaceUntil = 0;
@@ -458,6 +476,8 @@ export class SingularityEngine {
     this.recentClaimTimestamps = [];
     this.lastRelaySig = null;
     this.lastRelayAt = 0;
+    this.lastSnapshotFetchAt = 0;
+    this.snapshotDebounceMs = Math.max(1000, Number(options.snapshotDebounceMs ?? 30000));
 
     // Transport & memory sets
     this.h2Pool = new Array(this.h2PoolSize).fill(null);
@@ -473,6 +493,8 @@ export class SingularityEngine {
     this.wsReconnectTimerB = null;
     this.wsLaunchBTimer = null;
     this.wsHealthTimer = null;
+    this.wsHealthCheckIntervalMs = Math.max(20, Number(options.wsHealthCheckIntervalMs ?? 10000));
+    this.wsStaleThresholdMs = Math.max(5000, Number(options.wsStaleThresholdMs ?? 25000));
     this.wsHandshakeFailures = 0;
     this.wsHandshakeFailuresB = 0;
     this.wsLastMessage = Date.now();
@@ -488,11 +510,49 @@ export class SingularityEngine {
     this.debounceAttempts = new Map();
     this.reprobeTimers = new Map();
     this.pendingJitterTimers = new Set();
+    this.queuedSpacingIds = new Set();
 
     this.sseClients = new Set();
     this.server = null;
     this.renderKeepaliveTimer = null;
     this.renderKeepaliveIntervalMs = options.renderKeepaliveIntervalMs || (8 * 60 * 1000);
+  }
+
+  /**
+   * Prunes expired 30-minute processing slots and returns the active slot count.
+   */
+  pruneExpiredProcessingSlots(now = Date.now()) {
+    if (this.activeProcessingDeadlines.length > 0) {
+      this.activeProcessingDeadlines = this.activeProcessingDeadlines.filter(
+        (slot) => slot && Number.isFinite(slot.expiresAt) && slot.expiresAt > now
+      );
+    }
+    return this.activeProcessingDeadlines.length;
+  }
+
+  get activeProcessingCount() {
+    return this.pruneExpiredProcessingSlots();
+  }
+
+  set activeProcessingCount(val) {
+    const count = Math.max(0, Math.floor(Number(val) || 0));
+    const now = Date.now();
+    this.activeProcessingDeadlines = [];
+    for (let i = 0; i < count; i += 1) {
+      this.activeProcessingDeadlines.push({
+        orderId: `legacy-slot-${i}`,
+        expiresAt: now + this.processingSlotTtlMs
+      });
+    }
+  }
+
+  isWsHealthy(now = Date.now()) {
+    const wsOpen = Boolean(
+      (this.wsClient && this.wsClient.readyState === 1) ||
+      (this.wsClientB && this.wsClientB.readyState === 1)
+    );
+    if (!wsOpen) return false;
+    return (now - this.wsLastMessage) <= this.wsStaleThresholdMs;
   }
 
   log(category, message) {
@@ -767,7 +827,7 @@ export class SingularityEngine {
     this.claimsToday = 0;
     this.sessionWinsCount = 0;
     this.totalFiatClaimed = 0;
-    this.activeProcessingCount = 0;
+    this.activeProcessingDeadlines = [];
     this.consecutiveErrors = 0;
     this.minutePaceUntil = 0;
 
@@ -833,9 +893,13 @@ export class SingularityEngine {
         this.minutePaceCooldownEnabled = data.minutePaceCooldownEnabled;
       }
       if (typeof data.humanJitterEnabled === 'boolean') {
-        this.humanJitterEnabled = data.humanJitterEnabled;
-        this.jitterMinMs = data.humanJitterEnabled ? SINGULARITY_CONFIG.jitterMinMs : 0;
-        this.jitterMaxMs = data.humanJitterEnabled ? SINGULARITY_CONFIG.jitterMaxMs : 0;
+        // OTA tuning defaults enforce human jitter when enabled in ENGINE_TUNING_DEFAULTS
+        const effectiveHumanJitter = ENGINE_TUNING_DEFAULTS.humanJitterEnabled
+          ? true
+          : data.humanJitterEnabled;
+        this.humanJitterEnabled = effectiveHumanJitter;
+        this.jitterMinMs = effectiveHumanJitter ? EFFECTIVE_CONFIG.jitterMinMs : 0;
+        this.jitterMaxMs = effectiveHumanJitter ? EFFECTIVE_CONFIG.jitterMaxMs : 0;
       }
 
       this.username = data.username || decodeJwtPayload(savedToken)?.sub || null;
@@ -884,10 +948,11 @@ export class SingularityEngine {
     this.claimsToday = 0;
     this.sessionWinsCount = 0;
     this.totalFiatClaimed = 0;
-    this.activeProcessingCount = 0;
+    this.activeProcessingDeadlines = [];
     this.consecutiveErrors = 0;
     this.minutePaceUntil = 0;
     this.simultaneousCooldownUntil = 0;
+    this.lastSnapshotFetchAt = 0;
     this.rateLimitCooldownUntil = 0;
     this.serverBackoffUntil = 0;
     this.recentClaimTimestamps = [];
@@ -945,10 +1010,7 @@ export class SingularityEngine {
     this.engineEpoch += 1;
     this.consecutiveErrors = 0;
     this.sessionWinsCount = 0;
-    const wsUp = Boolean(
-      (this.wsClient && this.wsClient.readyState === 1) ||
-      (this.wsClientB && this.wsClientB.readyState === 1)
-    );
+    const wsUp = this.isWsHealthy();
     this.log('ENGINE', `START armed (Epoch ${this.engineEpoch}, Filter ₹${this.minAmount}–${this.maxAmount || 'Unlimited'})`);
     this.lastReflexMs = this.generateReflexDelay();
     this.startReflexTelemetryTick();
@@ -959,6 +1021,9 @@ export class SingularityEngine {
     });
     this.broadcastSnapshot();
     this.evaluateBufferedOrders();
+    if (!wsUp) {
+      this.fetchInitialMarketSnapshot().catch(() => {});
+    }
     return { ok: true, status: this.getStatusSnapshot() };
   }
 
@@ -977,6 +1042,7 @@ export class SingularityEngine {
       try { clearTimeout(timer); } catch {}
     }
     this.pendingJitterTimers.clear();
+    this.queuedSpacingIds.clear();
 
     for (const orderId of this.inFlight) {
       this.quarantinedInFlight.set(orderId, { pausedAt: performance.now(), epoch: this.engineEpoch });
@@ -1008,8 +1074,8 @@ export class SingularityEngine {
     }
     if (typeof humanJitterEnabled === 'boolean') {
       this.humanJitterEnabled = humanJitterEnabled;
-      this.jitterMinMs = humanJitterEnabled ? SINGULARITY_CONFIG.jitterMinMs : 0;
-      this.jitterMaxMs = humanJitterEnabled ? SINGULARITY_CONFIG.jitterMaxMs : 0;
+      this.jitterMinMs = humanJitterEnabled ? EFFECTIVE_CONFIG.jitterMinMs : 0;
+      this.jitterMaxMs = humanJitterEnabled ? EFFECTIVE_CONFIG.jitterMaxMs : 0;
     }
     this.log('FILTER', `Updated: ₹${this.minAmount} – ${this.maxAmount > 0 ? `₹${this.maxAmount}` : 'Unlimited'} | 60s Pacer=${this.minutePaceCooldownEnabled}`);
     this.saveSessionToDisk();
@@ -1156,6 +1222,7 @@ export class SingularityEngine {
     clearTimeout(this.wsReconnectTimer);
     clearTimeout(this.wsLaunchBTimer);
     if (!this.token || typeof globalThis.WebSocket === 'undefined') return;
+    this.wsLastMessage = Date.now();
 
     this.connectSocketSlot('A');
     if (this.dualWebSocketEnabled) {
@@ -1166,10 +1233,11 @@ export class SingularityEngine {
     clearInterval(this.wsHealthTimer);
     this.wsHealthTimer = setInterval(() => {
       if (!this.token) return;
-      if (Date.now() - this.wsLastMessage > 120000) {
+      if (Date.now() - this.wsLastMessage > this.wsStaleThresholdMs) {
+        this.log('WS', `Socket stale (>${Math.round(this.wsStaleThresholdMs / 1000)}s without frame); reconnecting`);
         this.initWebSocket();
       }
-    }, 30000);
+    }, this.wsHealthCheckIntervalMs);
     if (this.wsHealthTimer.unref) this.wsHealthTimer.unref();
   }
 
@@ -1195,6 +1263,7 @@ export class SingularityEngine {
 
     ws.addEventListener('open', () => {
       if ((isA ? this.wsClient : this.wsClientB) !== ws) return;
+      this.wsLastMessage = Date.now();
       if (isA) this.wsHandshakeFailures = 0;
       else this.wsHandshakeFailuresB = 0;
       this.log('WS', `Socket [${slot}] connected (0 REST polling)`);
@@ -1407,8 +1476,17 @@ export class SingularityEngine {
           );
 
         if (isSettlementEvent) {
-          if (this.activeProcessingCount > 0) {
-            this.activeProcessingCount = Math.max(0, this.activeProcessingCount - 1);
+          this.pruneExpiredProcessingSlots();
+          if (this.activeProcessingDeadlines.length > 0) {
+            const settledId = d?.payoutId || p?.id || p?.payoutId || d?.id || null;
+            const matchIdx = settledId
+              ? this.activeProcessingDeadlines.findIndex((slot) => slot.orderId === settledId)
+              : -1;
+            if (matchIdx !== -1) {
+              this.activeProcessingDeadlines.splice(matchIdx, 1);
+            } else {
+              this.activeProcessingDeadlines.shift();
+            }
             this.broadcastSnapshot();
           }
           return;
@@ -1426,9 +1504,16 @@ export class SingularityEngine {
       }
     }
 
-    if (!payoutId || fiatAmount <= 0) return;
-    if (this.inFlight.has(payoutId) || this.claimedIds.has(payoutId) || this.quarantinedInFlight.has(payoutId)) return;
-    if (this.seenPayoutIds.has(payoutId)) return;
+    this.enqueueIncomingOrder(payoutId, fiatAmount);
+  }
+
+  /**
+   * Shared intake gate for WS frames and WS-down one-shot startup snapshot.
+   */
+  enqueueIncomingOrder(payoutId, fiatAmount) {
+    if (!payoutId || fiatAmount <= 0) return false;
+    if (this.inFlight.has(payoutId) || this.claimedIds.has(payoutId) || this.quarantinedInFlight.has(payoutId)) return false;
+    if (this.seenPayoutIds.has(payoutId)) return false;
 
     this.seenPayoutIds.add(payoutId);
     if (this.seenPayoutIds.size > 500) {
@@ -1444,9 +1529,9 @@ export class SingularityEngine {
       this.broadcastSse({ type: 'ORDER_NEW', order: { id: payoutId, fiatAmount } });
     }
 
-    if (this.isPaused || !this.isAmountInFilter(fiatAmount)) return;
-    if (this.activeProcessingCount >= this.maxProcessingCap) return;
-    if (this.minutePaceCooldownEnabled && Date.now() < this.minutePaceUntil) return;
+    if (this.isPaused || !this.isAmountInFilter(fiatAmount)) return false;
+    if (this.activeProcessingCount >= this.maxProcessingCap) return false;
+    if (this.minutePaceCooldownEnabled && Date.now() < this.minutePaceUntil) return false;
 
     const currentEpoch = this.engineEpoch;
     const delay = this.generateReflexDelay();
@@ -1460,7 +1545,80 @@ export class SingularityEngine {
         if (failExp && Date.now() < failExp) return;
         this.dispatchClaimSingleBuffer(payoutId, fiatAmount, currentEpoch);
       }, delay);
+      if (timer.unref) timer.unref();
       this.pendingJitterTimers.add(timer);
+    }
+    return true;
+  }
+
+  /**
+   * One-shot startup snapshot ONLY when WebSocket is not healthy (zero periodic polling).
+   */
+  async fetchInitialMarketSnapshot() {
+    const isWsHealthy = this.isWsHealthy();
+    if (isWsHealthy) return { ok: false, skipped: 'ws_healthy', orders: 0 };
+    if (!this.token || this.isPaused) return { ok: false, skipped: 'inactive', orders: 0 };
+
+    const now = Date.now();
+    if (this.lastSnapshotFetchAt > 0 && now - this.lastSnapshotFetchAt < this.snapshotDebounceMs) {
+      return { ok: false, skipped: 'debounced', orders: 0 };
+    }
+
+    const snapshotPath = '/api/trade-api/trader-cabinet-pwa/payouts/new?limit=20&offset=0';
+    if (isForbiddenExchangePath(snapshotPath, { isWsHealthy })) {
+      return { ok: false, skipped: 'forbidden_path', orders: 0 };
+    }
+
+    this.lastSnapshotFetchAt = now;
+    try {
+      const headers = {
+        authorization: `Bearer ${this.token}`,
+        accept: 'application/json, text/plain, */*',
+        'accept-language': 'en-US,en;q=0.9',
+        origin: this.targetOrigin,
+        referer: `${this.targetOrigin}/pwa/app/buy`,
+        'user-agent': this.userAgent,
+        ...buildSecChUaHeaders(this.userAgent)
+      };
+      if (this.cookies) headers.cookie = this.cookies;
+
+      const res = await fetch(`${this.targetOrigin}${snapshotPath}`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(5000)
+      });
+      if (!res.ok) return { ok: false, status: res.status, orders: 0 };
+
+      const json = await res.json().catch(() => null);
+      const list = Array.isArray(json)
+        ? json
+        : (
+          (Array.isArray(json?.data) && json.data) ||
+          (Array.isArray(json?.content) && json.content) ||
+          (Array.isArray(json?.items) && json.items) ||
+          (Array.isArray(json?.payouts) && json.payouts) ||
+          (Array.isArray(json?.payload) && json.payload) ||
+          (Array.isArray(json?.data?.content) && json.data.content) ||
+          (Array.isArray(json?.data?.items) && json.data.items) ||
+          (Array.isArray(json?.data?.payouts) && json.data.payouts) ||
+          []
+        );
+
+      let enqueued = 0;
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const p = item.payout || item;
+        const status = String(p?.status || item.status || 'NEW').toUpperCase();
+        if (status && status !== 'NEW') continue;
+        const id = p?.id || item.payoutId || p?.payoutId || item.id;
+        const amt = Number(item.fiatAmount || p?.fiatAmount || p?.buyAmount || p?.amount || item.buyAmount || item.amount || 0);
+        if (id && amt > 0 && this.enqueueIncomingOrder(String(id), amt)) {
+          enqueued += 1;
+        }
+      }
+      return { ok: true, orders: enqueued };
+    } catch (err) {
+      return { ok: false, error: err.message, orders: 0 };
     }
   }
 
@@ -1518,10 +1676,8 @@ export class SingularityEngine {
       return false;
     }
     if (!orderId || typeof orderId !== 'string' || orderId.length < 8) return false;
-    if (this.claimedIds.has(orderId)) return false;
-    if (this.inFlight.size >= this.maxProcessingCap && !this.inFlight.has(orderId)) return false;
-
-    if (!bypassSpacing && nowMs - this.lastClaimDispatchTime < this.minClaimSpacingMs) return false;
+    if (this.claimedIds.has(orderId) || this.inFlight.has(orderId)) return false;
+    if (this.inFlight.size >= this.maxProcessingCap) return false;
 
     // Sliding 60s claim budget prevents runaway API bursts across distributed users
     this.recentClaimTimestamps = this.recentClaimTimestamps.filter((ts) => nowMs - ts < 60000);
@@ -1529,6 +1685,34 @@ export class SingularityEngine {
 
     const failExp = this.failedIds.get(orderId);
     if (failExp && nowMs < failExp) return false;
+
+    const elapsed = nowMs - this.lastClaimDispatchTime;
+    if (!bypassSpacing && elapsed < this.minClaimSpacingMs) {
+      if (this.queuedSpacingIds.has(orderId)) return false;
+      const dispatchEpoch = capturedEpoch !== null ? capturedEpoch : this.engineEpoch;
+      const waitMs = Math.max(1, (this.minClaimSpacingMs - elapsed) + (2 + Math.floor(Math.random() * 7)));
+      this.queuedSpacingIds.add(orderId);
+      const timer = setTimeout(() => {
+        this.pendingJitterTimers.delete(timer);
+        this.queuedSpacingIds.delete(orderId);
+        if (
+          this.isPaused ||
+          dispatchEpoch !== this.engineEpoch ||
+          this.claimedIds.has(orderId) ||
+          this.inFlight.has(orderId)
+        ) {
+          return;
+        }
+        const deferredFailExp = this.failedIds.get(orderId);
+        if (deferredFailExp && Date.now() < deferredFailExp) return;
+        this.dispatchClaimSingleBuffer(orderId, fiatAmount, dispatchEpoch);
+      }, waitMs);
+      if (timer.unref) timer.unref();
+      this.pendingJitterTimers.add(timer);
+      return false;
+    }
+
+    this.queuedSpacingIds.delete(orderId);
 
     const reqPath = `${this.pathPrefix}${orderId}${this.pathSuffix}`;
     if (isForbiddenExchangePath(reqPath)) return false;
@@ -1619,7 +1803,14 @@ export class SingularityEngine {
       this.sessionWinsCount += 1;
       this.totalFiatClaimed += Number(fiatAmount || 0);
       this.consecutiveErrors = 0;
-      this.activeProcessingCount += 1;
+      const winNow = Date.now();
+      this.pruneExpiredProcessingSlots(winNow);
+      if (!this.activeProcessingDeadlines.some((slot) => slot.orderId === orderId)) {
+        this.activeProcessingDeadlines.push({
+          orderId,
+          expiresAt: winNow + this.processingSlotTtlMs
+        });
+      }
 
       if (this.minutePaceCooldownEnabled) {
         this.minutePaceUntil = Date.now() + this.minutePaceDurationMs;
