@@ -48,6 +48,11 @@ class SingularityProtocolTest {
         assertEquals(20000L to 100000L, SingularityProtocol.normalizeFilterBounds("-500", "100000", 20000L, 100000L))
         assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("1.2.3", "10 20", 10000L, 100000L))
         assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("1e999", "1e999", 10000L, 100000L))
+        // Sub-rupee positive max and negative zero must not silently turn into unlimited (0)
+        assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("10000", "0.5", 10000L, 100000L))
+        assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("10000", "1e-2", 10000L, 100000L))
+        assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("10000", "-0", 10000L, 100000L))
+        assertEquals(20000L to 100000L, SingularityProtocol.normalizeFilterBounds("-0", "100000", 20000L, 100000L))
     }
 
     @Test
@@ -124,6 +129,26 @@ class SingularityProtocolTest {
         assertEquals(
             WsEvent.OrderSettled("ord-done-1"),
             SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT","data":"{\"status\":\"COMPLETED\",\"payoutId\":\"ord-done-1\"}"}""")
+        )
+
+        // PAYOUT_STATUS_CHANGED with PROCESSING or NEW must NOT emit OrderSettled
+        assertEquals(
+            WsEvent.Ignore,
+            SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_STATUS_CHANGED","data":"{\"payoutId\":\"ord-proc-1\",\"status\":\"PROCESSING\"}"}""")
+        )
+        assertEquals(
+            WsEvent.OrderNew("ord-new-status", 15000.0),
+            SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_STATUS_CHANGED","data":"{\"payoutId\":\"ord-new-status\",\"status\":\"NEW\",\"fiatAmount\":15000}"}""")
+        )
+
+        // Top-level payoutId without `data` object and JSON null payoutId fallback
+        assertEquals(
+            WsEvent.OrderSettled("ord-top-level"),
+            SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_CONFIRMED","payoutId":"ord-top-level"}""")
+        )
+        assertEquals(
+            WsEvent.OrderSettled("ord-nested-id"),
+            SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_CONFIRMED","data":{"payoutId":null,"id":"ord-nested-id"}}""")
         )
     }
 

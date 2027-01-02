@@ -2640,8 +2640,10 @@ class HftSniperEngine {
             const req = client.request(reqHeaders, { endStream: false });
 
             let isTimedOut = false;
+            let isSettled = false;
             // ⚡ HTTP/2 Stream Timeout Guard: prevents TCP / Edge stalls from blocking the socket
             req.setTimeout(2000, () => {
+                if (isSettled || isTimedOut) return;
                 isTimedOut = true;
                 this.log('H2:TIMEOUT', `⚠️ Claim stream timed out (>2000ms) on ${orderId.slice(0, 8)}. Aborting.`);
                 try { req.close(http2.constants.NGHTTP2_CANCEL); } catch { }
@@ -2670,7 +2672,8 @@ class HftSniperEngine {
             });
 
             req.on('end', () => {
-                if (isTimedOut) return;
+                if (isTimedOut || isSettled) return;
+                isSettled = true;
                 const latency = (performance.now() - t0).toFixed(2);
                 const wasQuarantined = this.quarantinedInFlight.has(orderId);
                 this.inFlight.delete(orderId);
@@ -2765,8 +2768,11 @@ class HftSniperEngine {
                     }
 
                     const lowerResp = responseData.toLowerCase();
+                    const isKnownNonAuthStatus = statusCode === 409 || statusCode === 423 || statusCode === 424 || statusCode === 429 || statusCode >= 500;
                     const isAuthOrTokenError = statusCode === 401 || statusCode === 403 ||
-                        lowerResp.includes('token') || lowerResp.includes('auth') || lowerResp.includes('credential') || lowerResp.includes('unauthorized');
+                        (!isKnownNonAuthStatus && (
+                            lowerResp.includes('token') || lowerResp.includes('auth') || lowerResp.includes('credential') || lowerResp.includes('unauthorized')
+                        ));
 
                     const isDebounce = statusCode === 429 && (body?.error === 'ERROR_DEBOUNCE' || responseData.includes('processed'));
                     const isTakenOrClosed = !isAuthOrTokenError && (
@@ -2784,14 +2790,15 @@ class HftSniperEngine {
                     );
 
                     const errCode = String(body?.error || body?.code || '').trim().toUpperCase();
-                    const isMaxSimultaneous = !isAuthOrTokenError && (
-                        errCode === 'ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED' ||
-                        (statusCode === 424 && errCode !== 'ERROR_COMMON' && errCode !== 'ERROR_PAYOUT_ALREADY_PROCESSED' &&
-                            (lowerResp.includes('max_simultaneous') || lowerResp.includes('simultaneous')))
-                    );
+                    const rawMsg = String(body?.message || '').trim();
                     const isOrderLocked = !isAuthOrTokenError && (
-                        (statusCode === 424 && errCode === 'ERROR_COMMON') ||
+                        (statusCode === 424 && errCode === 'ERROR_COMMON' && (!rawMsg || lowerResp.includes('lock'))) ||
                         lowerResp.includes("can't load search request with lock")
+                    );
+                    const isMaxSimultaneous = !isAuthOrTokenError && !isOrderLocked && (
+                        errCode === 'ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED' ||
+                        (statusCode === 424 && errCode !== 'ERROR_PAYOUT_ALREADY_PROCESSED' &&
+                            (lowerResp.includes('max_simultaneous') || lowerResp.includes('simultaneous')))
                     );
                     const isAlreadyProcessed = !isAuthOrTokenError && !isDebounce && errCode === 'ERROR_PAYOUT_ALREADY_PROCESSED';
 
@@ -2977,6 +2984,8 @@ class HftSniperEngine {
             });
 
             req.on('error', (err) => {
+                if (isTimedOut || isSettled) return;
+                isSettled = true;
                 this.inFlight.delete(orderId);
                 this.quarantinedInFlight.delete(orderId);
                 this.recentOrders.delete(orderId);
@@ -3107,12 +3116,17 @@ class HftSniperEngine {
                     }
 
                     // 🛡️ Automatic Settlement Handler: Decouple user intervention when orders complete
-                    if (parsed.type === 'PAYOUT_STATUS_CHANGED' ||
+                    const settledPayout = d?.payout || d;
+                    const settledStatus = String(settledPayout?.status || d?.status || parsed?.status || '').toUpperCase();
+                    if ((parsed.type === 'PAYOUT_STATUS_CHANGED' ||
                         parsed.type === 'PAYOUT_CONFIRMED' ||
                         parsed.type === 'PAYOUT_COMPLETED' ||
                         parsed.type === 'PAYOUT_CANCELLED' ||
+                        parsed.type === 'PAYOUT_CANCELED' ||
                         parsed.type === 'PAYOUT_REJECTED' ||
-                        parsed.type === 'PAYOUT_PAID') {
+                        parsed.type === 'PAYOUT_PAID') &&
+                        settledStatus !== 'NEW' &&
+                        settledStatus !== 'PROCESSING') {
                         this.simultaneousCooldownUntil = 0;
                         if (this.activeProcessingCount > 0) {
                             this.activeProcessingCount = Math.max(0, this.activeProcessingCount - 1);
@@ -3123,6 +3137,9 @@ class HftSniperEngine {
                                 message: `Order settled. ${this.activeProcessingCount} in PROCESSING.`
                             });
                         }
+                        return;
+                    }
+                    if (settledStatus && settledStatus !== 'NEW') {
                         return;
                     }
 

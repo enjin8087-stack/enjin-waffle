@@ -1932,8 +1932,9 @@ class SingularityEngine(
         val bodyJson = try { JSONObject(respText) } catch (_: Exception) { null }
         val lower = respText.lowercase()
         val rawErr = when {
-            bodyJson != null && !bodyJson.isNull("error") -> bodyJson.optString("error", "")
-            bodyJson != null && !bodyJson.isNull("code") -> bodyJson.optString("code", "")
+            bodyJson == null -> ""
+            !bodyJson.isNull("error") && bodyJson.optString("error", "").isNotBlank() -> bodyJson.optString("error", "")
+            !bodyJson.isNull("code") && bodyJson.optString("code", "").isNotBlank() -> bodyJson.optString("code", "")
             else -> ""
         }
         val errCode = rawErr.trim().uppercase()
@@ -1951,14 +1952,14 @@ class SingularityEngine(
                 lower.contains("jwt")
             ))
         val isDebounce = status == 429 && (errCode == "ERROR_DEBOUNCE" || lower.contains("processed"))
-        val isMaxSimultaneous = !isAuthErr && (
-            errCode == "ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED" ||
-                (status == 424 && errCode != "ERROR_COMMON" && errCode != "ERROR_PAYOUT_ALREADY_PROCESSED" &&
-                    (lower.contains("max_simultaneous") || lower.contains("simultaneous")))
-        )
         val isOrderLocked = !isAuthErr && (
-            (status == 424 && errCode == "ERROR_COMMON") ||
+            (status == 424 && errCode == "ERROR_COMMON" && (rawMsg.isEmpty() || lower.contains("lock"))) ||
                 lower.contains("can't load search request with lock")
+        )
+        val isMaxSimultaneous = !isAuthErr && !isOrderLocked && (
+            errCode == "ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED" ||
+                (status == 424 && errCode != "ERROR_PAYOUT_ALREADY_PROCESSED" &&
+                    (lower.contains("max_simultaneous") || lower.contains("simultaneous")))
         )
         val isAlreadyProcessed = !isAuthErr && !isDebounce && errCode == "ERROR_PAYOUT_ALREADY_PROCESSED"
         val isTakenOrClosed = !isAuthErr && !isMaxSimultaneous && !isOrderLocked && !isAlreadyProcessed && (

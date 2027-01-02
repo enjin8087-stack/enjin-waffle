@@ -59,6 +59,17 @@ test('normalizeFilterBounds enforces non-negative ordered INR bounds', () => {
   assert.deepEqual(normalizeFilterBounds('-500', '100000', 20000, 100000), { minAmount: 20000, maxAmount: 100000 });
   assert.deepEqual(normalizeFilterBounds('1.2.3', '10 20', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
   assert.deepEqual(normalizeFilterBounds('1e999', '1e999', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  // null/empty/negative fallbackMax must not coerce to 0 (unlimited) via Number(null) === 0
+  assert.deepEqual(normalizeFilterBounds('40000', 'abc', 10000, null), { minAmount: 40000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('40000', 'abc', 10000, ''), { minAmount: 40000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('40000', 'abc', 10000, -100), { minAmount: 40000, maxAmount: 100000 });
+  // Sub-rupee positive max and negative zero must not silently turn into unlimited (0)
+  assert.deepEqual(normalizeFilterBounds('10000', '0.5', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('10000', '1e-2', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('10000', 0.5, 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('10000', '-0', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('-0', '100000', 20000, 100000), { minAmount: 20000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('10000', -0, 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
 });
 
 test('SingularityEngine relays ONLY token/account to Render and handles full PC lifecycle', async () => {
@@ -399,6 +410,18 @@ test('Non-fatal payout rejections emit INFO notifications and keep running witho
   assert.equal(notices[notices.length - 1].message, 'Payout already processed — moving to next.');
   assert.equal(engine.dispatchClaimSingleBuffer('order-next0002', 25000, engine.engineEpoch), true);
   engine.inFlight.clear();
+
+  // 424 ERROR_COMMON with non-lock message stays generic 424
+  engine.handleClaimResponse(
+    'order-common02',
+    25000,
+    424,
+    JSON.stringify({ status: 424, error: 'ERROR_COMMON', message: 'Temporary dependency failure' }),
+    10,
+    false
+  );
+  assert.equal(engine.simultaneousCooldownUntil, 0);
+  assert.equal(notices[notices.length - 1].message, 'Payout not accepted (424: ERROR_COMMON) — moving to next.');
 
   // Unknown 424 -> safe notice, NO global simultaneous cooldown
   engine.handleClaimResponse('order-unk42401', 25000, 424, JSON.stringify({ status: 424, error: 'ERROR_OTHER_424' }), 10, false);
@@ -1449,6 +1472,27 @@ test('PC claim timeout is 3000ms, preserves healthy H2 session, and ignores post
     assert.ok(engine.failedIds.get('ord-timeout-01') >= before + 55000, 'Post-timeout error must NOT overwrite 60s failedIds down to 5s');
     assert.equal(engine.inFlight.size, 0);
     assert.match(notices[notices.length - 1].message, /timed out/i);
+
+    // Late timeout firing after a successful end() must be ignored (no failedIds entry, no timeout notice)
+    const noticeCountBeforeWin = notices.length;
+    engine.lastClaimDispatchTime = 0;
+    reqHandlers = {};
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-won-race01', 25000, engine.engineEpoch), true);
+    reqHandlers.response({ ':status': 200 });
+    reqHandlers.end();
+    assert.equal(engine.claimedIds.has('ord-won-race01'), true);
+    timeoutCb();
+    assert.equal(engine.failedIds.has('ord-won-race01'), false, 'Late timeout after 200 end must NOT mark won order failed');
+    assert.equal(notices.length, noticeCountBeforeWin, 'Late timeout after 200 end must NOT emit timeout notice');
+
+    // Top-level payoutId on PAYOUT_CONFIRMED matches specific slot instead of evicting oldest
+    engine.activeProcessingDeadlines = [
+      { orderId: 'ord-slot-1', expiresAt: Date.now() + 60000 },
+      { orderId: 'ord-slot-2', expiresAt: Date.now() + 60000 },
+      { orderId: 'ord-slot-3', expiresAt: Date.now() + 60000 }
+    ];
+    engine.processWebSocketNotification(JSON.stringify({ type: 'PAYOUT_CONFIRMED', payoutId: 'ord-slot-2' }), 'A');
+    assert.deepEqual(engine.activeProcessingDeadlines.map((s) => s.orderId), ['ord-slot-1', 'ord-slot-3']);
   } finally {
     engine.logout();
   }

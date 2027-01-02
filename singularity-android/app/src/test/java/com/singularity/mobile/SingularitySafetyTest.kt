@@ -123,6 +123,29 @@ class SingularitySafetyTest {
             assertEquals("Order locked (DB contention) — skipping.", notices.last().second)
             assertEquals(0L, engine.simultaneousCooldownUntilMs.get())
 
+            // 424 ERROR_COMMON with unrelated message stays generic 424; empty error falls back to code
+            engine.handleClaimHttpResponse(
+                "order-common02",
+                25000.0,
+                424,
+                """{"status":424,"error":"ERROR_COMMON","message":"Temporary dependency failure"}""",
+                12L,
+                false
+            )
+            assertEquals("Payout not accepted (424: ERROR_COMMON) — moving to next.", notices.last().second)
+            assertEquals(0L, engine.simultaneousCooldownUntilMs.get())
+
+            engine.handleClaimHttpResponse(
+                "order-emptyerr",
+                25000.0,
+                424,
+                """{"status":424,"error":"","code":"ERROR_PAYOUT_ALREADY_PROCESSED","message":""}""",
+                12L,
+                false
+            )
+            assertEquals("Payout already processed — moving to next.", notices.last().second)
+            assertEquals(0L, engine.simultaneousCooldownUntilMs.get())
+
             // Unknown 424 -> safe notice, no global simultaneous cooldown
             engine.handleClaimHttpResponse(
                 "order-unk42401",
@@ -834,7 +857,8 @@ class SingularitySafetyTest {
             assertEquals(1, authExpired.size)
             assertTrue(engine.isPaused.get())
 
-            // Resume for scattered 401 reset assertions
+            // Resume for scattered 401 reset assertions (block async renewal so background 401 on expired test token doesn't race)
+            engine.renewalBlockedByAuth.set(true)
             engine.startEngine()
             // 5. Scattered 401s reset on authenticated 424/409/423/debounce/429/400 responses,
             //    and "jwt"/"unauthorized" in 409/423/424 body does not trigger isAuthErr

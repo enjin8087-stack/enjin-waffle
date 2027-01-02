@@ -326,7 +326,8 @@ export function normalizeFilterBounds(rawMin, rawMax, fallbackMin = 10000, fallb
   const parseNum = (val, treatBlankAsZero = false) => {
     if (val === undefined || val === null) return NaN;
     if (typeof val === 'number') {
-      if (!Number.isFinite(val) || val < 0) return NaN;
+      if (!Number.isFinite(val) || val < 0 || Object.is(val, -0) || val > 1e15) return NaN;
+      if (treatBlankAsZero && val > 0 && val < 1) return NaN;
       return Math.trunc(val + 1e-9);
     }
     const trimmed = String(val).trim().toLowerCase();
@@ -341,9 +342,11 @@ export function normalizeFilterBounds(rawMin, rawMax, fallbackMin = 10000, fallb
     if (!normalized) return treatBlankAsZero ? 0 : NaN;
     const match = filterNumRegex.exec(normalized);
     if (!match) return NaN;
+    const numStr = match[1];
+    if (numStr.startsWith('-')) return NaN;
     const hasTrailingPlus = Boolean(match[3]);
     if (hasTrailingPlus && treatBlankAsZero) return NaN;
-    const base = Number(match[1]);
+    const base = Number(numStr);
     if (!Number.isFinite(base) || base < 0) return NaN;
     let multiplier = 1;
     const unit = (match[2] || '').toLowerCase();
@@ -352,15 +355,18 @@ export function normalizeFilterBounds(rawMin, rawMax, fallbackMin = 10000, fallb
     else if (unit === 'm') multiplier = 1000000;
     const scaled = base * multiplier;
     if (!Number.isFinite(scaled) || scaled > 1e15) return NaN;
+    if (treatBlankAsZero && scaled > 0 && scaled < 1) return NaN;
     return Math.trunc(scaled + 1e-9);
   };
 
   const pMin = parseNum(rawMin, false);
   const pMax = parseNum(rawMax, true);
-  const parsedFallbackMin = Number(fallbackMin);
-  const safeFallbackMin = Number.isFinite(parsedFallbackMin) ? Math.max(0, parsedFallbackMin) : 0;
-  const parsedFallbackMax = Number(fallbackMax);
-  const safeFallbackMax = Number.isFinite(parsedFallbackMax) ? Math.max(0, parsedFallbackMax) : 100000;
+  const parsedFallbackMin =
+    fallbackMin === null || fallbackMin === undefined || fallbackMin === '' ? NaN : Number(fallbackMin);
+  const safeFallbackMin = Number.isFinite(parsedFallbackMin) && parsedFallbackMin >= 0 ? parsedFallbackMin : 0;
+  const parsedFallbackMax =
+    fallbackMax === null || fallbackMax === undefined || fallbackMax === '' ? NaN : Number(fallbackMax);
+  const safeFallbackMax = Number.isFinite(parsedFallbackMax) && parsedFallbackMax >= 0 ? parsedFallbackMax : 100000;
   let min = Number.isFinite(pMin) ? Math.max(0, pMin) : safeFallbackMin;
   let max = Number.isFinite(pMax)
     ? (pMax <= 0 ? 0 : pMax)
@@ -1721,7 +1727,7 @@ export class SingularityEngine {
           this.pruneExpiredProcessingSlots();
           const hadSlots = this.activeProcessingDeadlines.length > 0;
           if (hadSlots) {
-            const settledId = d?.payoutId || p?.id || p?.payoutId || d?.id || null;
+            const settledId = d?.payoutId || p?.id || p?.payoutId || d?.id || parsed?.payoutId || parsed?.id || null;
             const matchIdx = settledId
               ? this.activeProcessingDeadlines.findIndex((slot) => slot.orderId === settledId)
               : -1;
@@ -2007,8 +2013,10 @@ export class SingularityEngine {
 
       const req = client.request(reqHeaders, { endStream: false });
       let timedOut = false;
+      let settled = false;
 
       req.setTimeout(this.claimTimeoutMs, () => {
+        if (settled || timedOut) return;
         timedOut = true;
         const wasQuarantined = this.quarantinedInFlight.has(orderId);
         try { req.close(http2.constants.NGHTTP2_CANCEL); } catch {}
@@ -2035,7 +2043,8 @@ export class SingularityEngine {
       req.on('response', (headers) => { statusCode = headers[':status']; });
       req.on('data', (chunk) => { responseData += chunk; });
       req.on('end', () => {
-        if (timedOut) return;
+        if (timedOut || settled) return;
+        settled = true;
         const latency = Number((performance.now() - t0).toFixed(2));
         const wasQuarantined = this.quarantinedInFlight.has(orderId);
         this.inFlight.delete(orderId);
@@ -2045,7 +2054,8 @@ export class SingularityEngine {
       });
 
       req.on('error', () => {
-        if (timedOut) return;
+        if (timedOut || settled) return;
+        settled = true;
         this.inFlight.delete(orderId);
         this.quarantinedInFlight.delete(orderId);
         this.failedIds.set(orderId, Date.now() + 5000);
@@ -2119,14 +2129,14 @@ export class SingularityEngine {
         lower.includes('jwt')
       ));
     const isDebounce = statusCode === 429 && (errCode === 'ERROR_DEBOUNCE' || lower.includes('processed'));
-    const isMaxSimultaneous = !isAuthErr && (
-      errCode === 'ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED' ||
-      (statusCode === 424 && errCode !== 'ERROR_COMMON' && errCode !== 'ERROR_PAYOUT_ALREADY_PROCESSED' &&
-        (lower.includes('max_simultaneous') || lower.includes('simultaneous')))
-    );
     const isOrderLocked = !isAuthErr && (
-      (statusCode === 424 && errCode === 'ERROR_COMMON') ||
+      (statusCode === 424 && errCode === 'ERROR_COMMON' && (!rawMsg || lower.includes('lock'))) ||
       lower.includes("can't load search request with lock")
+    );
+    const isMaxSimultaneous = !isAuthErr && !isOrderLocked && (
+      errCode === 'ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED' ||
+      (statusCode === 424 && errCode !== 'ERROR_PAYOUT_ALREADY_PROCESSED' &&
+        (lower.includes('max_simultaneous') || lower.includes('simultaneous')))
     );
     const isAlreadyProcessed = !isAuthErr && !isDebounce && errCode === 'ERROR_PAYOUT_ALREADY_PROCESSED';
     const isTakenOrClosed = !isAuthErr && !isMaxSimultaneous && !isOrderLocked && !isAlreadyProcessed && (

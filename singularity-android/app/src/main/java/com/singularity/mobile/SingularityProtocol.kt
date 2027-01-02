@@ -155,9 +155,11 @@ object SingularityProtocol {
                 .trim()
             if (normalized.isEmpty()) return if (treatBlankAsZero) 0L else null
             val match = filterNumRegex.matchEntire(normalized) ?: return null
+            val numStr = match.groupValues[1]
+            if (numStr.startsWith("-")) return null
             val hasTrailingPlus = match.groupValues[3].isNotEmpty()
             if (hasTrailingPlus && treatBlankAsZero) return null
-            val base = match.groupValues[1].toDoubleOrNull() ?: return null
+            val base = numStr.toDoubleOrNull() ?: return null
             if (!base.isFinite() || base < 0.0) return null
             val unit = match.groupValues[2]
             val multiplier = when (unit) {
@@ -168,6 +170,7 @@ object SingularityProtocol {
             }
             val scaled = base * multiplier
             if (!scaled.isFinite() || scaled > 1e15) return null
+            if (treatBlankAsZero && scaled > 0.0 && scaled < 1.0) return null
             return (scaled + 1e-9).toLong()
         }
 
@@ -321,30 +324,34 @@ object SingularityProtocol {
                     return if (!takenId.isNullOrEmpty()) WsEvent.OrderTaken(takenId) else WsEvent.Ignore
                 }
 
-                fun extractOrderId(): String? {
-                    val rawId = d?.optString("payoutId", "")?.ifEmpty {
-                        p?.optString("id", "")?.ifEmpty {
-                            p.optString("payoutId", "").ifEmpty { d.optString("id", "") }
-                        }
-                    }?.ifEmpty {
-                        parsed.optString("payoutId", "").ifEmpty { parsed.optString("id", "") }
-                    }
-                    return rawId?.trim()?.ifEmpty { null }
+                fun JSONObject?.optNonNullString(key: String): String? {
+                    if (this == null || isNull(key)) return null
+                    val value = optString(key, "").trim()
+                    return value.ifEmpty { null }
                 }
 
-                if (typeUpper in settledTypeNames) {
-                    return WsEvent.OrderSettled(extractOrderId())
-                }
+                fun extractOrderId(): String? =
+                    d.optNonNullString("payoutId")
+                        ?: p.optNonNullString("id")
+                        ?: p.optNonNullString("payoutId")
+                        ?: d.optNonNullString("id")
+                        ?: parsed.optNonNullString("payoutId")
+                        ?: parsed.optNonNullString("id")
 
                 if (typeUpper == "PAYOUT_LIMIT_CHANGED") {
                     return WsEvent.Ignore
                 }
 
-                val statusUpper = (p?.optString("status", "")?.ifEmpty {
-                    d?.optString("status", "")
-                } ?: parsed.optString("status", "")).trim().uppercase()
+                val statusUpper = (
+                    p.optNonNullString("status")
+                        ?: d.optNonNullString("status")
+                        ?: parsed.optNonNullString("status")
+                        ?: ""
+                    ).uppercase()
 
-                if (statusUpper in settledStatusNames) {
+                if (statusUpper in settledStatusNames ||
+                    (typeUpper in settledTypeNames && statusUpper != "NEW" && statusUpper != "PROCESSING")
+                ) {
                     return WsEvent.OrderSettled(extractOrderId())
                 }
                 if (statusUpper == "TAKEN" || statusUpper == "ACCEPTED_BY_ANOTHER_TRADER") {
