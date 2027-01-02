@@ -572,4 +572,376 @@ class SingularitySafetyTest {
             acceptThread.interrupt()
         }
     }
+
+    private fun makeFakeJwt(sub: String, expOffsetSec: Long): String {
+        val enc = java.util.Base64.getUrlEncoder().withoutPadding()
+        val header = enc.encodeToString("""{"alg":"HS256","typ":"JWT"}""".toByteArray(Charsets.UTF_8))
+        val exp = (System.currentTimeMillis() / 1000L) + expOffsetSec
+        val payload = enc.encodeToString("""{"sub":"$sub","exp":$exp}""".toByteArray(Charsets.UTF_8))
+        return "$header.$payload.signaturevalue1234567890"
+    }
+
+    @Test
+    fun overlappingRenewalPreservesLiveStateAndCountersAndIgnoresPostLogoutRace() {
+        val engine = SingularityEngine(renderUrl = "")
+        try {
+            // 1. Short-lived JWT renewal delay avoids 10s spin loop
+            assertEquals(45L * 60_000L, engine.computeTokenRenewalDelayMs(60L * 60_000L))
+            assertEquals(450_000L, engine.computeTokenRenewalDelayMs(10L * 60_000L))
+            assertEquals(60_000L, engine.computeTokenRenewalDelayMs(30_000L))
+            assertEquals(60_000L, engine.computeTokenRenewalDelayMs(-5_000L))
+
+            // 2. Manual login starts paused; startEngine + win populates live state
+            val initialJwt = makeFakeJwt("android_renew_user", 3600L)
+            val freshJwt = makeFakeJwt("android_renew_user", 7200L)
+            val loginRes = engine.activateSession(initialJwt, "sid=old", isRenewal = false)
+            assertTrue(loginRes.ok)
+            assertTrue(engine.isPaused.get())
+
+            engine.startEngine()
+            engine.handleClaimHttpResponse("order-win-r01", 20000.0, 200, "{}", 10L, false)
+            engine.consecutiveErrors.set(2)
+            assertFalse(engine.isPaused.get())
+            assertEquals(1, engine.getStatusSnapshot().sessionWinsCount)
+            assertEquals(1, engine.getStatusSnapshot().activeProcessingCount)
+
+            // 3. Overlapping renewal MUST keep engine running and preserve counters/slots/pacer
+            val renewRes = engine.activateSession(freshJwt, "sid=new", isRenewal = true)
+            assertTrue(renewRes.ok)
+            assertEquals(freshJwt, engine.token)
+            assertEquals("sid=new", engine.cookies)
+            assertFalse(engine.isPaused.get())
+            assertEquals(1, engine.getStatusSnapshot().sessionWinsCount)
+            assertEquals(1, engine.getStatusSnapshot().claimsToday)
+            assertEquals(1, engine.getStatusSnapshot().activeProcessingCount)
+            assertTrue(engine.getStatusSnapshot().minutePaceActive)
+            assertEquals(0, engine.consecutiveErrors.get())
+
+            // 4. Fresh manual login still pauses and resets counters
+            val freshManual = engine.activateSession(initialJwt, null, isRenewal = false)
+            assertTrue(freshManual.ok)
+            assertTrue(engine.isPaused.get())
+            assertEquals(0, engine.getStatusSnapshot().sessionWinsCount)
+            assertEquals(0, engine.getStatusSnapshot().activeProcessingCount)
+
+            // 5. Renewal racing with logout MUST NOT resurrect session
+            engine.logout()
+            val postLogoutRenew = engine.activateSession(freshJwt, null, isRenewal = true)
+            assertFalse(postLogoutRenew.ok)
+            assertEquals(null, engine.token)
+            assertFalse(engine.getStatusSnapshot().authenticated)
+            assertTrue(engine.isPaused.get())
+        } finally {
+            engine.shutdown()
+        }
+    }
+
+    @Test
+    fun transientRenewalErrorWhileTokenValidDoesNotEmitAuthExpiredAnd424ResetsConsecutiveErrors() {
+        val loginMode = java.util.concurrent.atomic.AtomicReference("drop")
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val reqLine = reader.readLine() ?: return@use
+                            var contentLength = 0
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                                if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                                    contentLength = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                                }
+                            }
+                            if (contentLength > 0) {
+                                val buf = CharArray(contentLength)
+                                var read = 0
+                                while (read < contentLength) {
+                                    val r = reader.read(buf, read, contentLength - read)
+                                    if (r < 0) break
+                                    read += r
+                                }
+                            }
+                            if (!reqLine.contains("/api/login")) return@use
+                            val mode = loginMode.get()
+                            if (mode == "drop") {
+                                // Abrupt close triggers IOException -> transient network error
+                                return@use
+                            }
+                            val (code, body) = when (mode) {
+                                "401" -> 401 to """{"error":"Invalid credentials"}"""
+                                "403" -> 403 to """{"error":"Forbidden"}"""
+                                "408" -> 408 to """{"error":"Request Timeout"}"""
+                                "2fa" -> 401 to """{"require2fa":true,"error":"2FA required"}"""
+                                "expired_ok" -> 200 to """{"token":"${makeFakeJwt("android_live_user", -60L)}"}"""
+                                else -> 200 to """{"token":"${makeFakeJwt("android_live_user", 7200L)}"}"""
+                            }
+                            val bytes = body.toByteArray(Charsets.UTF_8)
+                            val resp = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                            s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                            s.getOutputStream().write(bytes)
+                            s.getOutputStream().flush()
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:${server.localPort}", renderUrl = "")
+        val authExpired = CopyOnWriteArrayList<String>()
+        val notices = CopyOnWriteArrayList<Pair<SliderHealth, String>>()
+        engine.listener = object : SingularityEngine.Listener {
+            override fun onSnapshot(snapshot: SingularityStatusSnapshot) {}
+            override fun onOrderArrived(orderId: String, fiatAmount: Double) {}
+            override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {}
+            override fun onAuthExpired(message: String) { authExpired.add(message) }
+            override fun onEngineNotice(health: SliderHealth, message: String) { notices.add(health to message) }
+        }
+
+        try {
+            loginMode.set("200")
+            val loginRes = engine.loginWithCredentials("android_live_user", "pw", null)
+            assertTrue(loginRes.ok)
+            engine.startEngine()
+            assertFalse(engine.isPaused.get())
+
+            // 1. Transient drop during renewal keeps engine running without onAuthExpired
+            loginMode.set("drop")
+            assertFalse(engine.renewTokenOverlapping())
+            assertFalse(engine.isPaused.get())
+            assertTrue(authExpired.isEmpty())
+            assertEquals(SliderHealth.INFO, notices.last().first)
+
+            // 2. Non-transient 401/403/408/2FA while current JWT is still valid MUST NOT emit onAuthExpired or pause engine
+            for (mode in listOf("401", "403", "408", "2fa")) {
+                engine.renewalBlockedByAuth.set(false)
+                loginMode.set(mode)
+                assertFalse(engine.renewTokenOverlapping())
+                assertFalse("Engine paused on $mode while token still valid", engine.isPaused.get())
+                assertTrue("onAuthExpired fired prematurely on $mode while token still valid", authExpired.isEmpty())
+                assertEquals(SliderHealth.INFO, notices.last().first)
+                if (mode == "2fa") {
+                    assertTrue("2FA rejection should block repeated auto-login with stale code", engine.renewalBlockedByAuth.get())
+                }
+            }
+
+            // 3. Transient drop when token IS expired MUST keep retrying without onAuthExpired
+            loginMode.set("expired_ok")
+            engine.renewalBlockedByAuth.set(false)
+            assertTrue(engine.loginWithCredentials("android_live_user", "pw", null, isRenewal = true).ok)
+            loginMode.set("drop")
+            assertFalse(engine.renewTokenOverlapping())
+            assertFalse(engine.isPaused.get())
+            assertTrue(authExpired.isEmpty())
+
+            // 4. Real 401 when token IS expired emits onAuthExpired and pauses cleanly
+            loginMode.set("401")
+            assertFalse(engine.renewTokenOverlapping())
+            assertEquals(1, authExpired.size)
+            assertTrue(engine.isPaused.get())
+
+            // Resume for scattered 401 reset assertions
+            engine.startEngine()
+            // 5. Scattered 401s reset on authenticated 424/409/423/debounce/429/400 responses,
+            //    and "jwt"/"unauthorized" in 409/423/424 body does not trigger isAuthErr
+            for (i in 1..3) {
+                engine.handleClaimHttpResponse("ord-auth-pre-$i", 20000.0, 401, """{"error":"Unauthorized"}""", 10L, false)
+            }
+            assertEquals(3, engine.consecutiveErrors.get())
+            engine.handleClaimHttpResponse(
+                "ord-424-reset",
+                20000.0,
+                424,
+                """{"status":424,"statusName":"FAILED_DEPENDENCY","error":"ERROR_PAYOUT_ALREADY_PROCESSED","message":"jwt check ignored","payload":{}}""",
+                10L,
+                false
+            )
+            assertEquals(0, engine.consecutiveErrors.get())
+            assertFalse(engine.isPaused.get())
+            engine.handleClaimHttpResponse("ord-auth-post-1", 20000.0, 401, """{"error":"Unauthorized"}""", 10L, false)
+            assertEquals(1, engine.consecutiveErrors.get())
+            engine.handleClaimHttpResponse("ord-deb-reset", 20000.0, 429, """{"error":"ERROR_DEBOUNCE"}""", 10L, false)
+            engine.reprobeTimers.remove("ord-deb-reset")?.cancel(false)
+            assertEquals(0, engine.consecutiveErrors.get())
+            engine.handleClaimHttpResponse("ord-auth-post-2", 20000.0, 401, """{"error":"Unauthorized"}""", 10L, false)
+            engine.handleClaimHttpResponse("ord-400-reset", 20000.0, 400, """{"error":"CUSTOM_RULE"}""", 10L, false)
+            assertEquals(0, engine.consecutiveErrors.get())
+            engine.handleClaimHttpResponse("ord-auth-post-3", 20000.0, 401, """{"error":"Unauthorized"}""", 10L, false)
+            engine.handleClaimHttpResponse("ord-409-jwt", 20000.0, 409, """{"error":"ERROR_PAYOUT_ALREADY_ACCEPTED","message":"unauthorized"}""", 10L, false)
+            assertEquals(0, engine.consecutiveErrors.get())
+            assertFalse(engine.isPaused.get())
+        } finally {
+            running.set(false)
+            engine.shutdown()
+            try { server.close() } catch (_: Exception) {}
+            acceptThread.interrupt()
+        }
+    }
+
+    @Test
+    fun truncatedClaimResponseBodyNeverLeaksInFlightSlot() {
+        val hitCount = AtomicInteger(0)
+        val fourthHitLatch = CountDownLatch(4)
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            reader.readLine() ?: return@use
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                            }
+                            val n = hitCount.incrementAndGet()
+                            val out = s.getOutputStream()
+                            if (n <= 3) {
+                                // Claim 100 bytes but send only 1 byte and close socket -> IOException in body.string()
+                                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{".toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            } else {
+                                val body = """{"status":424,"error":"ERROR_PAYOUT_ALREADY_PROCESSED"}"""
+                                out.write("HTTP/1.1 424 Failed\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            }
+                            fourthHitLatch.countDown()
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:${server.localPort}", renderUrl = "")
+        try {
+            engine.token = makeFakeJwt("trunc_user", 3600L)
+            engine.isPaused.set(false)
+            engine.minClaimSpacingMs = 0L
+            val epoch = engine.engineEpoch.get()
+            for (i in 1..4) {
+                assertTrue("Dispatch #$i should succeed without inFlight leak", engine.dispatchClaim("order-trunc-00$i", 25000.0, epoch))
+                Thread.sleep(200)
+            }
+            assertTrue("Expected all 4 claims including post-truncation claim to execute", fourthHitLatch.await(3, TimeUnit.SECONDS))
+            assertFalse(engine.isPaused.get())
+        } finally {
+            running.set(false)
+            engine.shutdown()
+            try { server.close() } catch (_: Exception) {}
+            acceptThread.interrupt()
+        }
+    }
+
+    @Test
+    fun wsFailureTriggeredRenewalReconnectsOnSuccessAndFallsBackWithoutStrandingOnFailure() {
+        val wsAttempts = AtomicInteger(0)
+        val loginAttempts = AtomicInteger(0)
+        val loginMode = java.util.concurrent.atomic.AtomicReference("drop")
+        val reconnectAfterFailedRenewLatch = CountDownLatch(3)
+        val reconnectAfterSuccessRenewLatch = CountDownLatch(1)
+        val acceptFreshToken = AtomicBoolean(false)
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val reqLine = reader.readLine() ?: return@use
+                            var contentLength = 0
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                                if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                                    contentLength = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                                }
+                            }
+                            if (contentLength > 0) {
+                                val buf = CharArray(contentLength)
+                                var read = 0
+                                while (read < contentLength) {
+                                    val r = reader.read(buf, read, contentLength - read)
+                                    if (r < 0) break
+                                    read += r
+                                }
+                            }
+                            if (reqLine.contains("/api/login")) {
+                                loginAttempts.incrementAndGet()
+                                if (loginMode.get() == "drop") return@use
+                                val fresh = makeFakeJwt("ws_renew_user", 7200L)
+                                val body = """{"token":"$fresh"}"""
+                                val bytes = body.toByteArray(Charsets.UTF_8)
+                                val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                                s.getOutputStream().write(bytes)
+                                s.getOutputStream().flush()
+                                return@use
+                            }
+                            if (reqLine.contains("/sock/topic/notification")) {
+                                wsAttempts.incrementAndGet()
+                                if (acceptFreshToken.get()) {
+                                    reconnectAfterSuccessRenewLatch.countDown()
+                                } else {
+                                    reconnectAfterFailedRenewLatch.countDown()
+                                }
+                                val resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                                s.getOutputStream().flush()
+                            } else {
+                                val resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                                s.getOutputStream().flush()
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:${server.localPort}", renderUrl = "")
+        try {
+            engine.renewalCooldownMs = 0L
+            loginMode.set("200")
+            assertTrue(engine.loginWithCredentials("ws_renew_user", "pw", null).ok)
+            engine.startEngine()
+            assertFalse(engine.isPaused.get())
+
+            // 1. Failing renewal after 2 WS handshake failures must NOT strand WS; must keep reconnecting
+            loginMode.set("drop")
+            assertTrue(
+                "WS should fall back to reconnect after failed renewal (wsAttempts=${wsAttempts.get()}, loginAttempts=${loginAttempts.get()})",
+                reconnectAfterFailedRenewLatch.await(15, TimeUnit.SECONDS)
+            )
+            assertFalse(engine.isPaused.get())
+            assertTrue("Expected renewal attempt after 2 WS failures", loginAttempts.get() >= 2)
+
+            // 2. Successful renewal reconnects WS seamlessly while staying LIVE
+            acceptFreshToken.set(true)
+            loginMode.set("200")
+            assertTrue(
+                "WS should reconnect on renewed token (wsAttempts=${wsAttempts.get()})",
+                reconnectAfterSuccessRenewLatch.await(15, TimeUnit.SECONDS)
+            )
+            assertFalse(engine.isPaused.get())
+        } finally {
+            running.set(false)
+            engine.shutdown()
+            try { server.close() } catch (_: Exception) {}
+            acceptThread.interrupt()
+        }
+    }
 }

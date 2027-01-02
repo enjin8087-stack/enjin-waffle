@@ -445,6 +445,11 @@ export class SingularityEngine {
     this.sessionFile = options.sessionFile !== undefined
       ? options.sessionFile
       : path.join(os.homedir(), '.singularity-pc', 'session.json');
+    this.sessionGen = 1;
+    this.isRenewingToken = false;
+    this.renewalBlockedByAuth = false;
+    this.lastRenewalAttemptAt = 0;
+    this.renewalCooldownMs = Math.max(5000, Number(options.renewalCooldownMs ?? 60000));
     this.token = null;
     this.cookies = null;
     this.username = null;
@@ -754,7 +759,7 @@ export class SingularityEngine {
     }
   }
 
-  async loginWithCredentials({ username, password, code }) {
+  async loginWithCredentials({ username, password, code }, { isRenewal = false, expectedSessionGen = this.sessionGen } = {}) {
     const cleanUser = String(username || '').trim();
     if (!cleanUser || !password) {
       return { ok: false, status: 400, error: 'Username and password are required.' };
@@ -823,20 +828,26 @@ export class SingularityEngine {
 
       const cookies = parseSetCookieHeader(res.headers);
 
-      this.username = cleanUser;
-      this.password = password;
-      this.totpCode = code ? String(code).trim() : null;
+      if (!isRenewal) {
+        this.username = cleanUser;
+        this.password = password;
+        this.totpCode = code ? String(code).trim() : null;
+      }
 
-      return this.activateSession(token, cookies);
+      return this.activateSession(token, cookies, { isRenewal, expectedSessionGen });
     } catch (err) {
-      return { ok: false, status: 502, error: `Network error: ${err.message}` };
+      return { ok: false, status: 502, isNetworkError: true, error: `Network error: ${err.message}` };
     }
   }
 
-  async activateSession(rawToken, cookies = null) {
+  async activateSession(rawToken, cookies = null, { isRenewal = false, expectedSessionGen = this.sessionGen } = {}) {
     const cleanToken = String(rawToken || '').trim().replace(/^Bearer\s+/i, '');
     if (!cleanToken || !cleanToken.includes('.')) {
       return { ok: false, status: 400, error: 'Invalid JWT token format.' };
+    }
+
+    if (isRenewal && (!this.token || this.sessionGen !== expectedSessionGen)) {
+      return { ok: false, status: 409, error: 'Session changed during renewal.' };
     }
 
     const payload = decodeJwtPayload(cleanToken);
@@ -847,15 +858,25 @@ export class SingularityEngine {
     this.token = cleanToken;
     this.cookies = cookies;
     this.tokenExpiry = extractTokenExpiryMs(cleanToken);
-    this.isPaused = true;
-    this.claimsToday = 0;
-    this.sessionWinsCount = 0;
-    this.totalFiatClaimed = 0;
-    this.activeProcessingDeadlines = [];
     this.consecutiveErrors = 0;
-    this.minutePaceUntil = 0;
+    this.wsHandshakeFailures = 0;
+    this.wsHandshakeFailuresB = 0;
+    this.renewalBlockedByAuth = false;
 
-    this.log('AUTH', `Session active for ${this.username || 'Trader'}`);
+    if (!isRenewal) {
+      this.sessionGen += 1;
+      this.lastRenewalAttemptAt = 0;
+      this.isPaused = true;
+      this.claimsToday = 0;
+      this.sessionWinsCount = 0;
+      this.totalFiatClaimed = 0;
+      this.activeProcessingDeadlines = [];
+      this.minutePaceUntil = 0;
+    }
+
+    this.log('AUTH', isRenewal
+      ? `Session token renewed seamlessly for ${this.username || 'Trader'} (${this.isPaused ? 'standby' : 'staying LIVE'})`
+      : `Session active for ${this.username || 'Trader'}`);
     this.saveSessionToDisk();
     try {
       const host = new URL(this.targetOrigin).hostname;
@@ -864,7 +885,10 @@ export class SingularityEngine {
     this.startDnsMaintenance();
     this.relayTokenToRender().catch(() => {});
     this.scheduleTokenRenewal();
-    this.initHttp2Pool();
+    const liveH2Count = this.h2Pool.filter((c) => c && !c.destroyed && !c.closed).length;
+    if (!isRenewal || liveH2Count === 0) {
+      this.initHttp2Pool();
+    }
     this.initWebSocket();
     this.broadcastSnapshot();
 
@@ -963,6 +987,7 @@ export class SingularityEngine {
   }
 
   logout() {
+    this.sessionGen += 1;
     this.pauseEngine('USER_LOGOUT');
     clearTimeout(this.renewalTimer);
     this.renewalTimer = null;
@@ -987,6 +1012,8 @@ export class SingularityEngine {
     this.minutePaceUntil = 0;
     this.simultaneousCooldownUntil = 0;
     this.lastSnapshotFetchAt = 0;
+    this.lastRenewalAttemptAt = 0;
+    this.renewalBlockedByAuth = false;
     this.rateLimitCooldownUntil = 0;
     this.serverBackoffUntil = 0;
     this.recentClaimTimestamps = [];
@@ -1026,11 +1053,23 @@ export class SingularityEngine {
     if (this.dnsRefreshTimer.unref) this.dnsRefreshTimer.unref();
   }
 
-  scheduleTokenRenewal() {
+  computeTokenRenewalDelayMs(msLeft) {
+    if (msLeft > 20 * 60 * 1000) {
+      return msLeft - 15 * 60 * 1000;
+    }
+    if (msLeft > 60 * 1000) {
+      return Math.max(60 * 1000, Math.floor(msLeft * 0.75));
+    }
+    return 60 * 1000;
+  }
+
+  scheduleTokenRenewal(overrideDelayMs = null) {
     clearTimeout(this.renewalTimer);
-    if (!this.username || !this.password) return;
+    if (this.renewalBlockedByAuth || !this.username || !this.password) return;
     const msLeft = this.tokenExpiry - Date.now();
-    const renewInMs = Math.max(10000, msLeft - 15 * 60 * 1000);
+    const renewInMs = overrideDelayMs !== null
+      ? Math.max(1000, overrideDelayMs)
+      : this.computeTokenRenewalDelayMs(msLeft);
     this.renewalTimer = setTimeout(() => {
       this.renewTokenOverlapping().catch(() => {});
     }, renewInMs);
@@ -1038,18 +1077,72 @@ export class SingularityEngine {
   }
 
   async renewTokenOverlapping() {
-    if (!this.username || !this.password) return false;
-    const res = await this.loginWithCredentials({
-      username: this.username,
-      password: this.password,
-      code: this.totpCode
-    });
-    if (!res.ok) {
-      this.broadcastSse({ type: 'AUTH_EXPIRED', error: res.error });
-      return false;
+    if (!this.username || !this.password || !this.token || this.renewalBlockedByAuth) return false;
+    if (this.isRenewingToken) return false;
+    this.isRenewingToken = true;
+    this.lastRenewalAttemptAt = Date.now();
+    const expectedGen = this.sessionGen;
+    const u = this.username;
+    const p = this.password;
+    const c = this.totpCode;
+    try {
+      const res = await this.loginWithCredentials(
+        { username: u, password: p, code: c },
+        { isRenewal: true, expectedSessionGen: expectedGen }
+      );
+      if (!this.token || this.sessionGen !== expectedGen) return false;
+      if (!res.ok) {
+        const now = Date.now();
+        const tokenStillValid = this.tokenExpiry > now + 5000;
+        const transientFailure = Boolean(
+          res.isNetworkError || res.status === 0 || res.status >= 500 ||
+          res.status === 429 || res.status === 408 || res.status === 425
+        );
+        if (transientFailure) {
+          this.log('AUTH:WARN', `Token renewal delayed (${res.error || res.status}); keeping active session and retrying.`);
+          this.broadcastSse({
+            type: 'ENGINE_NOTICE',
+            health: 'INFO',
+            message: 'Session refresh delayed — retrying shortly.'
+          });
+          const retryMs = (this.tokenExpiry - now) > 300000 ? 60000 : 30000;
+          this.scheduleTokenRenewal(retryMs);
+          return false;
+        }
+        const is2fa = Boolean(c || res.requires2fa);
+        if (tokenStillValid) {
+          if (is2fa) {
+            this.renewalBlockedByAuth = true;
+            this.log('AUTH:WARN', 'Token renewal requires a new 2FA code; keeping unexpired session active until expiry.');
+            this.broadcastSse({
+              type: 'ENGINE_NOTICE',
+              health: 'INFO',
+              message: 'Session refresh needs a new 2FA code when it expires — continuing.'
+            });
+          } else {
+            this.log('AUTH:WARN', `Token renewal rejected (${res.status}); keeping unexpired session active until expiry.`);
+            this.broadcastSse({
+              type: 'ENGINE_NOTICE',
+              health: 'INFO',
+              message: 'Session refresh warning — continuing with current session.'
+            });
+            const waitMs = Math.min(10 * 60 * 1000, Math.max(60000, this.tokenExpiry - now - 60000));
+            this.scheduleTokenRenewal(waitMs);
+          }
+          return false;
+        }
+        if (is2fa) {
+          this.renewalBlockedByAuth = true;
+        }
+        this.pauseEngine('AUTH_EXPIRED');
+        this.broadcastSse({ type: 'AUTH_EXPIRED', error: res.error });
+        return false;
+      }
+      this.broadcastSse({ type: 'TOKEN_RENEWED', tokenExpires: new Date(this.tokenExpiry).toISOString() });
+      return true;
+    } finally {
+      this.isRenewingToken = false;
     }
-    this.broadcastSse({ type: 'TOKEN_RENEWED', tokenExpires: new Date(this.tokenExpiry).toISOString() });
-    return true;
   }
 
   startEngine() {
@@ -1372,16 +1465,8 @@ export class SingularityEngine {
       this.broadcastSnapshot();
 
       const failures = isA ? this.wsHandshakeFailures : this.wsHandshakeFailuresB;
-      if (isA && failures >= 2 && this.username && this.password && !this.isReauthenticatingWs) {
-        this.isReauthenticatingWs = true;
-        this.renewTokenOverlapping().finally(() => {
-          this.isReauthenticatingWs = false;
-          this.wsHandshakeFailures = 0;
-        });
-        return;
-      }
-
-      if (this.token) {
+      const scheduleReconnect = () => {
+        if (!this.token) return;
         const baseDelay = failures > 0
           ? Math.min(30000, 1500 * Math.pow(2, Math.min(4, failures)))
           : (isA ? 1500 : 2200);
@@ -1390,9 +1475,43 @@ export class SingularityEngine {
         const delay = Math.round(baseDelay * jitterFactor);
         const timer = setTimeout(() => this.connectSocketSlot(slot), delay);
         if (timer.unref) timer.unref();
-        if (isA) this.wsReconnectTimer = timer;
-        else this.wsReconnectTimerB = timer;
+        if (isA) {
+          clearTimeout(this.wsReconnectTimer);
+          this.wsReconnectTimer = timer;
+        } else {
+          clearTimeout(this.wsReconnectTimerB);
+          this.wsReconnectTimerB = timer;
+        }
+      };
+
+      if (
+        isA &&
+        failures >= 2 &&
+        !this.renewalBlockedByAuth &&
+        this.username &&
+        this.password &&
+        !this.isReauthenticatingWs &&
+        (Date.now() - this.lastRenewalAttemptAt >= this.renewalCooldownMs)
+      ) {
+        this.isReauthenticatingWs = true;
+        this.renewTokenOverlapping()
+          .then((renewed) => {
+            if (renewed) {
+              this.wsHandshakeFailures = 0;
+            } else if (this.token) {
+              scheduleReconnect();
+            }
+          })
+          .catch(() => {
+            if (this.token) scheduleReconnect();
+          })
+          .finally(() => {
+            this.isReauthenticatingWs = false;
+          });
+        return;
       }
+
+      scheduleReconnect();
     });
   }
 
@@ -1837,7 +1956,6 @@ export class SingularityEngine {
       req.on('error', () => {
         this.inFlight.delete(orderId);
         this.quarantinedInFlight.delete(orderId);
-        this.consecutiveErrors += 1;
         this.failedIds.set(orderId, Date.now() + 5000);
         try { this.dnsResolver.invalidate(new URL(this.targetOrigin).hostname); } catch {}
       });
@@ -1898,12 +2016,16 @@ export class SingularityEngine {
     const lower = String(responseData || '').toLowerCase();
     const errCode = String(body?.error || body?.code || '').trim().toUpperCase();
     const rawMsg = String(body?.message || '').trim();
+    const isKnownNonAuthStatus =
+      statusCode === 409 || statusCode === 423 || statusCode === 424 || statusCode === 429 || statusCode >= 500;
     const isAuthErr =
       statusCode === 401 ||
       statusCode === 403 ||
-      lower.includes('unauthorized') ||
-      lower.includes('invalid token') ||
-      lower.includes('jwt');
+      (!isKnownNonAuthStatus && (
+        lower.includes('unauthorized') ||
+        lower.includes('invalid token') ||
+        lower.includes('jwt')
+      ));
     const isDebounce = statusCode === 429 && (errCode === 'ERROR_DEBOUNCE' || lower.includes('processed'));
     const isTakenOrClosed = !isAuthErr && (
       statusCode === 409 ||
@@ -1933,6 +2055,7 @@ export class SingularityEngine {
     );
 
     if (isDebounce) {
+      this.consecutiveErrors = 0;
       this.log('CLAIM:DEBOUNCE', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} in ${latency}ms`);
       const attempts = (this.debounceAttempts.get(orderId) || 0) + 1;
       this.debounceAttempts.set(orderId, attempts);
@@ -1959,6 +2082,7 @@ export class SingularityEngine {
       }
       this.pivotToNextOrder(orderId);
     } else if (isTakenOrClosed) {
+      this.consecutiveErrors = 0;
       this.log('CLAIM:TAKEN', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'TAKEN'}) in ${latency}ms`);
       if (this.reprobeTimers.has(orderId)) {
         clearTimeout(this.reprobeTimers.get(orderId));
@@ -1973,6 +2097,7 @@ export class SingularityEngine {
       });
       this.pivotToNextOrder(orderId);
     } else if (statusCode === 429) {
+      this.consecutiveErrors = 0;
       this.log('CLAIM:RATE', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP 429 (${errCode || 'RATE'}) in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
@@ -1991,6 +2116,7 @@ export class SingularityEngine {
       });
       this.pivotToNextOrder(orderId);
     } else if (isLimitOrBalance) {
+      this.consecutiveErrors = 0;
       this.log('CLAIM:LIMIT', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || rawMsg || 'LIMIT'}) in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 60000);
       const amtLabel = fiatAmount > 0 ? ` (₹${Math.round(fiatAmount)})` : '';
@@ -2002,6 +2128,7 @@ export class SingularityEngine {
       });
       this.pivotToNextOrder(orderId);
     } else if (statusCode === 424 || errCode === 'ERROR_PAYOUT_ALREADY_PROCESSED' || lower.includes('simultaneous')) {
+      this.consecutiveErrors = 0;
       this.log('CLAIM:BUSY', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'BUSY'}) in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
@@ -2017,13 +2144,16 @@ export class SingularityEngine {
       if (this.consecutiveErrors >= this.maxConsecutiveErrors) {
         this.pauseEngine('AUTH_FATAL');
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Your session could not be verified. Please contact the developer.' });
-      } else if (this.username && this.password) {
+      } else if (!this.renewalBlockedByAuth && this.username && this.password) {
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Refreshing session...' });
         this.renewTokenOverlapping().catch(() => {});
       } else {
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Session check warning — continuing.' });
       }
     } else {
+      if (statusCode >= 400 && statusCode < 500) {
+        this.consecutiveErrors = 0;
+      }
       const shortDetail = (errCode || rawMsg).replace(/[\r\n]+/g, ' ').slice(0, 40);
       this.log('CLAIM:REJECT', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} ${shortDetail} in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);

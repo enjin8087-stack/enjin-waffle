@@ -40,18 +40,23 @@ class SingularityForegroundService : Service() {
         if (snap.isPaused && SingularityRuntime.engine.shouldAutoResumeAfterProcessRestart()) {
             snap = SingularityRuntime.engine.startEngine()
         }
-        if (!snap.authenticated || snap.isPaused) {
-            stopSelfSafely()
-            return START_NOT_STICKY
-        }
-
         val notification = buildLiveNotification(this, snap)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(LIVE_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(LIVE_NOTIFICATION_ID, notification)
         }
+        if (!snap.authenticated || snap.isPaused) {
+            stopSelfSafely()
+            return START_NOT_STICKY
+        }
+
+        isServiceRunning = true
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelfSafely()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -63,6 +68,7 @@ class SingularityForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceRunning = false
         releaseLocks()
         super.onDestroy()
     }
@@ -110,6 +116,7 @@ class SingularityForegroundService : Service() {
     }
 
     private fun stopSelfSafely() {
+        isServiceRunning = false
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {}
@@ -128,10 +135,12 @@ class SingularityForegroundService : Service() {
 
         fun start(context: Context) {
             try {
-                isServiceRunning = true
                 val intent = Intent(context, SingularityForegroundService::class.java)
                 ContextCompat.startForegroundService(context, intent)
-            } catch (_: Exception) {}
+                isServiceRunning = true
+            } catch (_: Exception) {
+                isServiceRunning = false
+            }
         }
 
         fun stop(context: Context) {
@@ -157,15 +166,7 @@ class SingularityForegroundService : Service() {
                 ensureNotificationChannels(context)
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
                 val snap = SingularityRuntime.engine.getStatusSnapshot()
-                val notif = NotificationCompat.Builder(context, LIVE_CHANNEL_ID)
-                    .setSmallIcon(R.mipmap.ic_launcher)
-                    .setContentTitle("Singularity • Live (${snap.sessionWinsCount}/${snap.maxSessionWins})")
-                    .setContentText(message)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                    .build()
-                nm.notify(LIVE_NOTIFICATION_ID, notif)
+                nm.notify(LIVE_NOTIFICATION_ID, buildLiveNotification(context, snap, noticeText = message))
             } catch (_: Exception) {}
         }
 
@@ -223,7 +224,11 @@ class SingularityForegroundService : Service() {
             }
         }
 
-        private fun buildLiveNotification(context: Context, snap: SingularityStatusSnapshot): Notification {
+        private fun buildLiveNotification(
+            context: Context,
+            snap: SingularityStatusSnapshot,
+            noticeText: String? = null
+        ): Notification {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
@@ -246,10 +251,12 @@ class SingularityForegroundService : Service() {
 
             val statusText = if (snap.wsConnected) "Live" else "Connecting"
             val reflexText = "${snap.currentReflexMs.coerceAtLeast(snap.jitterMinMs)}ms"
+            val bodyText = noticeText?.takeIf { it.isNotBlank() }
+                ?: "Running in background • ${snap.restPollRate}/s REST • $reflexText"
             return NotificationCompat.Builder(context, LIVE_CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("Singularity • $statusText (${snap.sessionWinsCount}/${snap.maxSessionWins})")
-                .setContentText("Running in background • ${snap.restPollRate}/s REST • $reflexText")
+                .setContentText(bodyText)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)

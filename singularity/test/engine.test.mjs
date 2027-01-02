@@ -923,3 +923,305 @@ test('Low-latency transport pre-refreshes expiring DNS cache and heals empty H2 
     engine.logout();
   }
 });
+
+test('Overlapping token renewal keeps engine LIVE, preserves counters, handles short JWTs and transient errors, and ignores post-logout races', async () => {
+  let loginMode = 'ok';
+  let loginCalls = 0;
+  let renewedJwt = makeFakeJwt('renew_pc_user', 7200);
+  const mockAuth = http.createServer((req, res) => {
+    if (req.url === '/api/login') {
+      loginCalls += 1;
+      if (loginMode === 'network_drop') {
+        res.socket.destroy();
+        return;
+      }
+      if (loginMode === '401') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Invalid credentials' }));
+      }
+      if (loginMode === '403') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Forbidden' }));
+      }
+      if (loginMode === '408') {
+        res.writeHead(408, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Request Timeout' }));
+      }
+      if (loginMode === '2fa') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ require2fa: true, error: '2FA required' }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ token: renewedJwt }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockAuth.listen(0, '127.0.0.1', resolve));
+  const authPort = mockAuth.address().port;
+
+  const engine = new SingularityEngine({
+    port: 0,
+    targetOrigin: `http://127.0.0.1:${authPort}`,
+    renderUrl: '',
+    sessionFile: null,
+    renewalCooldownMs: 60000
+  });
+  engine.initHttp2Pool = () => {};
+  engine.initWebSocket = () => {};
+  engine.h2Pool = [{ destroyed: false, closed: false, request: () => ({ setTimeout: () => {}, end: () => {}, on: () => {} }) }];
+
+  const events = [];
+  engine.sseClients.add({
+    write(chunk) {
+      if (chunk.startsWith('data: ')) {
+        try { events.push(JSON.parse(chunk.slice(6).trim())); } catch {}
+      }
+    }
+  });
+
+  try {
+    // 1. Renewal delay avoids 10s spin on short-lived JWTs
+    assert.equal(engine.computeTokenRenewalDelayMs(60 * 60 * 1000), 45 * 60 * 1000);
+    assert.equal(engine.computeTokenRenewalDelayMs(10 * 60 * 1000), 450_000);
+    assert.equal(engine.computeTokenRenewalDelayMs(30 * 1000), 60_000);
+    assert.equal(engine.computeTokenRenewalDelayMs(-5000), 60_000);
+
+    // 2. Manual login starts paused and resets counters
+    const initialJwt = makeFakeJwt('renew_pc_user', 3600);
+    engine.username = 'renew_pc_user';
+    engine.password = 'secret-pass';
+    await engine.activateSession(initialJwt);
+    engine.startEngine();
+    engine.handleClaimResponse('ord-win-ren01', 20000, 200, '{}', 10, false);
+    engine.consecutiveErrors = 2;
+    assert.equal(engine.isPaused, false);
+    assert.equal(engine.sessionWinsCount, 1);
+    assert.equal(engine.activeProcessingCount, 1);
+
+    // 3. Successful overlapping renewal keeps engine LIVE and preserves counters/slots
+    const renewed = await engine.renewTokenOverlapping();
+    assert.equal(renewed, true);
+    assert.equal(engine.token, renewedJwt);
+    assert.equal(engine.isPaused, false);
+    assert.equal(engine.sessionWinsCount, 1);
+    assert.equal(engine.claimsToday, 1);
+    assert.equal(engine.totalFiatClaimed, 20000);
+    assert.equal(engine.activeProcessingCount, 1);
+    assert.equal(engine.consecutiveErrors, 0);
+    assert.ok(engine.minutePaceUntil > Date.now());
+    assert.ok(events.some((e) => e.type === 'TOKEN_RENEWED'));
+
+    // 4. Fresh manual activateSession (isRenewal=false) still pauses and resets
+    await engine.activateSession(initialJwt, null, { isRenewal: false });
+    assert.equal(engine.isPaused, true);
+    assert.equal(engine.sessionWinsCount, 0);
+    assert.equal(engine.activeProcessingCount, 0);
+
+    // 5. Transient network error during renewal keeps running and does NOT emit AUTH_EXPIRED
+    engine.startEngine();
+    events.length = 0;
+    loginMode = 'network_drop';
+    const netFail = await engine.renewTokenOverlapping();
+    assert.equal(netFail, false);
+    assert.equal(engine.isPaused, false);
+    assert.equal(events.some((e) => e.type === 'AUTH_EXPIRED'), false);
+    assert.equal(events.some((e) => e.type === 'ENGINE_NOTICE' && e.health === 'INFO'), true);
+
+    // 6. Non-transient 401/403/408/2FA while token is still valid MUST keep running without AUTH_EXPIRED
+    for (const mode of ['401', '403', '408', '2fa']) {
+      engine.renewalBlockedByAuth = false;
+      events.length = 0;
+      loginMode = mode;
+      const res = await engine.renewTokenOverlapping();
+      assert.equal(res, false);
+      assert.equal(engine.isPaused, false);
+      assert.equal(events.some((e) => e.type === 'AUTH_EXPIRED'), false);
+      assert.equal(events.some((e) => e.type === 'ENGINE_NOTICE' && e.health === 'INFO'), true);
+      if (mode === '2fa') {
+        assert.equal(engine.renewalBlockedByAuth, true);
+      }
+    }
+
+    // 7. Transient network error when token IS expired keeps retrying without AUTH_EXPIRED
+    engine.renewalBlockedByAuth = false;
+    engine.tokenExpiry = Date.now() - 1000;
+    events.length = 0;
+    loginMode = 'network_drop';
+    assert.equal(await engine.renewTokenOverlapping(), false);
+    assert.equal(engine.isPaused, false);
+    assert.equal(events.some((e) => e.type === 'AUTH_EXPIRED'), false);
+
+    // 8. Real 401 when token IS expired emits AUTH_EXPIRED and pauses cleanly
+    events.length = 0;
+    loginMode = '401';
+    const authFail = await engine.renewTokenOverlapping();
+    assert.equal(authFail, false);
+    assert.equal(engine.isPaused, true);
+    assert.equal(events.some((e) => e.type === 'AUTH_EXPIRED'), true);
+
+    // 9. Renewal racing with logout MUST NOT resurrect session
+    const staleGen = engine.sessionGen;
+    engine.logout();
+    const raceRes = await engine.activateSession(renewedJwt, null, { isRenewal: true, expectedSessionGen: staleGen });
+    assert.equal(raceRes.ok, false);
+    assert.equal(engine.token, null);
+    assert.equal(engine.getStatusSnapshot().authenticated, false);
+    assert.equal(engine.isPaused, true);
+    assert.ok(loginCalls >= 3);
+  } finally {
+    engine.logout();
+    await new Promise((resolve) => mockAuth.close(resolve));
+  }
+});
+
+test('Scattered 401s reset on authenticated 424/409/423 responses and H2 stream errors do not pause engine on 424', async () => {
+  const engine = new SingularityEngine({
+    port: 0,
+    renderUrl: '',
+    sessionFile: null,
+    minClaimSpacingMs: 0
+  });
+  engine.initHttp2Pool = () => {};
+  engine.initWebSocket = () => {};
+  engine.token = makeFakeJwt('resilience_pc_user');
+  engine.isPaused = false;
+
+  try {
+    // 1. 3 transient 401s followed by 424 ERROR_PAYOUT_ALREADY_PROCESSED resets consecutiveErrors to 0
+    for (let i = 1; i <= 3; i += 1) {
+      engine.handleClaimResponse(`ord-auth-pre-${i}`, 20000, 401, JSON.stringify({ error: 'unauthorized' }), 10, false);
+    }
+    assert.equal(engine.consecutiveErrors, 3);
+    assert.equal(engine.isPaused, false);
+
+    engine.handleClaimResponse('ord-424-reset1', 20000, 424, JSON.stringify({ error: 'ERROR_PAYOUT_ALREADY_PROCESSED' }), 10, false);
+    assert.equal(engine.consecutiveErrors, 0);
+    assert.equal(engine.isPaused, false);
+
+    // A later single 401 must NOT trigger FATAL pause (count is 1, not 4)
+    engine.handleClaimResponse('ord-auth-post1', 20000, 401, JSON.stringify({ error: 'unauthorized' }), 10, false);
+    assert.equal(engine.consecutiveErrors, 1);
+    assert.equal(engine.isPaused, false);
+
+    // 409, 423, debounce 429, and non-auth 400 also reset consecutiveErrors (and "jwt"/"unauthorized" in 409/423/424 body is ignored)
+    engine.handleClaimResponse('ord-409-reset1', 20000, 409, JSON.stringify({ error: 'ERROR_PAYOUT_ALREADY_ACCEPTED', message: 'unauthorized' }), 10, false);
+    assert.equal(engine.consecutiveErrors, 0);
+    engine.handleClaimResponse('ord-auth-post2', 20000, 401, JSON.stringify({ error: 'unauthorized' }), 10, false);
+    engine.handleClaimResponse('ord-423-reset1', 20000, 423, JSON.stringify({ error: 'LIMIT', message: 'jwt' }), 10, false);
+    assert.equal(engine.consecutiveErrors, 0);
+    engine.handleClaimResponse('ord-auth-post3', 20000, 401, JSON.stringify({ error: 'unauthorized' }), 10, false);
+    engine.handleClaimResponse('ord-deb-reset1', 20000, 429, JSON.stringify({ error: 'ERROR_DEBOUNCE' }), 10, false);
+    if (engine.reprobeTimers.has('ord-deb-reset1')) {
+      clearTimeout(engine.reprobeTimers.get('ord-deb-reset1'));
+      engine.reprobeTimers.delete('ord-deb-reset1');
+    }
+    assert.equal(engine.consecutiveErrors, 0);
+    engine.handleClaimResponse('ord-auth-post4', 20000, 401, JSON.stringify({ error: 'unauthorized' }), 10, false);
+    engine.handleClaimResponse('ord-400-reset1', 20000, 400, JSON.stringify({ error: 'CUSTOM_RULE' }), 10, false);
+    assert.equal(engine.consecutiveErrors, 0);
+
+    // 2. 4 transient H2 req.on('error') events followed by 424 must NOT pause engine
+    let errorCb = null;
+    engine.h2Pool = [{
+      destroyed: false,
+      closed: false,
+      request: () => ({
+        setTimeout: () => {},
+        end: () => {},
+        on: (ev, cb) => {
+          if (ev === 'error') errorCb = cb;
+        }
+      })
+    }];
+    for (let i = 1; i <= 4; i += 1) {
+      errorCb = null;
+      assert.equal(engine.dispatchClaimSingleBuffer(`ord-h2err-000${i}`, 20000, engine.engineEpoch), true);
+      assert.equal(typeof errorCb, 'function');
+      errorCb(new Error('stream reset'));
+    }
+    assert.equal(engine.consecutiveErrors, 0);
+    engine.handleClaimResponse('ord-424-afterh2', 20000, 424, JSON.stringify({ error: 'ERROR_PAYOUT_ALREADY_PROCESSED' }), 10, false);
+    assert.equal(engine.isPaused, false);
+  } finally {
+    engine.logout();
+  }
+});
+
+test('WS handshake failures trigger overlapping renewal and fall back to reconnect without stranding WS', async () => {
+  const origWebSocket = globalThis.WebSocket;
+  const createdSockets = [];
+
+  class MockWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.handlers = {};
+      createdSockets.push(this);
+    }
+    addEventListener(ev, cb) {
+      (this.handlers[ev] ||= []).push(cb);
+    }
+    emit(ev, payload = {}) {
+      for (const cb of this.handlers[ev] || []) cb(payload);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  globalThis.WebSocket = MockWebSocket;
+  const engine = new SingularityEngine({ port: 0, renderUrl: '', sessionFile: null, renewalCooldownMs: 5000 });
+  let renewCalls = 0;
+  let renewShouldSucceed = false;
+  engine.username = 'ws_pc_user';
+  engine.password = 'pw';
+  engine.token = makeFakeJwt('ws_pc_user', 3600);
+  engine.isPaused = false;
+  engine.lastRenewalAttemptAt = 0;
+  engine.renewTokenOverlapping = async () => {
+    renewCalls += 1;
+    if (renewShouldSucceed) {
+      engine.token = makeFakeJwt('ws_pc_user', 7200);
+      engine.connectSocketSlot('A');
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    // 1. Failing renewal on 2nd WS failure preserves failure count and schedules fallback reconnect
+    engine.connectSocketSlot('A');
+    assert.equal(createdSockets.length, 1);
+    createdSockets[0].emit('error');
+    createdSockets[0].emit('close');
+    assert.equal(engine.wsHandshakeFailures, 1);
+    assert.ok(engine.wsReconnectTimer);
+    clearTimeout(engine.wsReconnectTimer);
+
+    engine.connectSocketSlot('A');
+    createdSockets[1].emit('error');
+    createdSockets[1].emit('close');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(renewCalls, 1);
+    assert.equal(engine.wsHandshakeFailures, 2);
+    assert.ok(engine.wsReconnectTimer, 'Expected fallback reconnect timer after failed WS-triggered renewal');
+    clearTimeout(engine.wsReconnectTimer);
+
+    // 2. Successful renewal reconnects immediately and resets wsHandshakeFailures
+    renewShouldSucceed = true;
+    engine.lastRenewalAttemptAt = 0;
+    engine.connectSocketSlot('A');
+    createdSockets[2].emit('error');
+    createdSockets[2].emit('close');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(renewCalls, 2);
+    assert.equal(engine.wsHandshakeFailures, 0);
+    assert.equal(createdSockets.length, 4);
+    assert.equal(engine.isPaused, false);
+  } finally {
+    globalThis.WebSocket = origWebSocket;
+    engine.logout();
+  }
+});

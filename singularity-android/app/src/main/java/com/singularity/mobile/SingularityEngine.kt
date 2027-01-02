@@ -72,7 +72,10 @@ data class SingularityStatusSnapshot(
 data class LoginResult(
     val ok: Boolean,
     val error: String? = null,
-    val snapshot: SingularityStatusSnapshot? = null
+    val snapshot: SingularityStatusSnapshot? = null,
+    val statusCode: Int = 0,
+    val isNetworkError: Boolean = false,
+    val requires2fa: Boolean = false
 )
 
 enum class SliderHealth {
@@ -104,6 +107,7 @@ class SingularityEngine(
         const val TRANSPORT_MAINT_INTERVAL_SEC = 10L
         const val CLAIM_POOL_KEEPALIVE_SEC = 300L
         const val SNAPSHOT_DEBOUNCE_MS = 30_000L
+        const val RENEWAL_COOLDOWN_MS = 60_000L
     }
 
     private class LowDelaySocketFactory(
@@ -229,6 +233,11 @@ class SingularityEngine(
         .build()
 
     private val executor: ScheduledExecutorService = Executors.newScheduledThreadPool(3)
+    private val ioExecutor = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "Singularity-IO").apply {
+            isDaemon = true
+        }
+    }
     private val claimScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "Singularity-Claim-Timer").apply {
             isDaemon = true
@@ -242,6 +251,13 @@ class SingularityEngine(
     internal val isFetchingSnapshot = AtomicBoolean(false)
 
     @Volatile var listener: Listener? = null
+
+    private val sessionLock = Any()
+    private val sessionGen = AtomicInteger(1)
+    private val isRenewingToken = AtomicBoolean(false)
+    internal val renewalBlockedByAuth = AtomicBoolean(false)
+    internal val lastRenewalAttemptMs = AtomicLong(0L)
+    internal var renewalCooldownMs: Long = RENEWAL_COOLDOWN_MS
 
     @Volatile internal var token: String? = null
     @Volatile internal var cookies: String? = null
@@ -286,6 +302,9 @@ class SingularityEngine(
     internal val pendingJitterTasks = Collections.newSetFromMap(ConcurrentHashMap<ScheduledFuture<*>, Boolean>())
     internal val queuedSpacingIds = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
+    private val wsLock = Any()
+    private val wsGenA = AtomicInteger(0)
+    private val wsGenB = AtomicInteger(0)
     @Volatile private var wsA: WebSocket? = null
     @Volatile private var wsB: WebSocket? = null
     internal val wsAConnected = AtomicBoolean(false)
@@ -312,26 +331,28 @@ class SingularityEngine(
     init {
         startRenderKeepalive()
         pacerTickTask = executor.scheduleAtFixedRate({
-            val now = System.currentTimeMillis()
-            var shouldNotify = false
-            val paceUntil = minutePaceUntilMs.get()
-            if (paceUntil > 0L) {
-                if (now >= paceUntil) {
-                    minutePaceUntilMs.set(0L)
+            try {
+                val now = System.currentTimeMillis()
+                var shouldNotify = false
+                val paceUntil = minutePaceUntilMs.get()
+                if (paceUntil > 0L) {
+                    if (now >= paceUntil) {
+                        minutePaceUntilMs.set(0L)
+                    }
+                    shouldNotify = true
                 }
-                shouldNotify = true
-            }
-            val prevActive = activeProcessingCount.get()
-            if (pruneExpiredProcessingSlots(now) != prevActive) {
-                shouldNotify = true
-            }
-            if (!isPaused.get()) {
-                generateReflexDelayMs()
-                shouldNotify = true
-            }
-            if (shouldNotify) {
-                notifySnapshot()
-            }
+                val prevActive = activeProcessingCount.get()
+                if (pruneExpiredProcessingSlots(now) != prevActive) {
+                    shouldNotify = true
+                }
+                if (!isPaused.get()) {
+                    generateReflexDelayMs()
+                    shouldNotify = true
+                }
+                if (shouldNotify) {
+                    notifySnapshot()
+                }
+            } catch (_: Exception) {}
         }, 1, 1, TimeUnit.SECONDS)
     }
 
@@ -385,7 +406,13 @@ class SingularityEngine(
         listener?.onSnapshot(getStatusSnapshot())
     }
 
-    fun loginWithCredentials(user: String, pass: String, code: String?): LoginResult {
+    fun loginWithCredentials(
+        user: String,
+        pass: String,
+        code: String?,
+        isRenewal: Boolean = false,
+        expectedSessionGen: Int = sessionGen.get()
+    ): LoginResult {
         val cleanUser = user.trim()
         if (cleanUser.isEmpty() || pass.isEmpty()) {
             return LoginResult(false, "Username and password are required.")
@@ -439,25 +466,32 @@ class SingularityEngine(
                         } else {
                             "Two-factor authentication (2FA) required. Enter your 6-digit code."
                         }
-                        return LoginResult(false, msg)
+                        return LoginResult(false, msg, statusCode = 401, requires2fa = true)
                     }
                     val err = parsed?.optString("message", "")?.ifEmpty {
                         parsed.optString("error", "")
                     }?.ifEmpty { "Login failed (HTTP ${res.code})" } ?: "Login failed (HTTP ${res.code})"
-                    return LoginResult(false, err)
+                    return LoginResult(false, err, statusCode = res.code)
                 }
 
                 val hdrMap = res.headers.toMultimap()
                 val acquiredToken = SingularityProtocol.extractTokenFromResponse(bodyText, hdrMap)
-                    ?: return LoginResult(false, "Login succeeded but no token was returned.")
+                    ?: return LoginResult(false, "Login succeeded but no token was returned.", statusCode = res.code)
 
                 val setCookies = res.headers.values("Set-Cookie")
                 val cookieStr = SingularityProtocol.parseCookieHeader(setCookies)
 
-                username = cleanUser
-                password = pass
-                totpCode = code?.trim()?.ifEmpty { null }
-                return activateSession(acquiredToken, cookieStr)
+                if (!isRenewal) {
+                    username = cleanUser
+                    password = pass
+                    totpCode = code?.trim()?.ifEmpty { null }
+                }
+                return activateSession(
+                    acquiredToken,
+                    cookieStr,
+                    isRenewal = isRenewal,
+                    expectedSessionGen = expectedSessionGen
+                )
             }
         }
 
@@ -482,41 +516,68 @@ class SingularityEngine(
                     .build()
                 executeLoginCall(dohFallbackClient)
             } catch (retryErr: Exception) {
-                LoginResult(false, "Network error: ${retryErr.message ?: firstErr.message ?: "Unable to connect"}")
+                LoginResult(
+                    false,
+                    "Network error: ${retryErr.message ?: firstErr.message ?: "Unable to connect"}",
+                    statusCode = 0,
+                    isNetworkError = true
+                )
             }
         }
     }
 
-    private fun activateSession(rawToken: String, rawCookies: String?): LoginResult {
+    internal fun activateSession(
+        rawToken: String,
+        rawCookies: String?,
+        isRenewal: Boolean = false,
+        expectedSessionGen: Int = sessionGen.get()
+    ): LoginResult {
         val cleanToken = rawToken.trim().replace(Regex("^Bearer\\s+", RegexOption.IGNORE_CASE), "")
         if (!cleanToken.contains('.')) {
             return LoginResult(false, "Invalid JWT token format.")
         }
         val jwtPayload = SingularityProtocol.decodeJwtPayload(cleanToken)
-        if (username.isNullOrBlank()) {
-            val sub = jwtPayload?.optString("sub", "").orEmpty()
-            if (sub.isNotEmpty()) username = sub
-        }
+        val shouldPersistRunning: Boolean
+        synchronized(sessionLock) {
+            if (isRenewal && (isShutdown.get() || token.isNullOrBlank() || sessionGen.get() != expectedSessionGen)) {
+                return LoginResult(false, "Session changed during renewal.", statusCode = 409)
+            }
+            if (username.isNullOrBlank()) {
+                val sub = jwtPayload?.optString("sub", "").orEmpty()
+                if (sub.isNotEmpty()) username = sub
+            }
 
-        token = cleanToken
-        cookies = rawCookies
-        tokenExpiryMs = SingularityProtocol.extractTokenExpiryMs(cleanToken)
-        isPaused.set(true)
-        claimsToday.set(0)
-        sessionWinsCount.set(0)
-        totalFiatClaimed = 0.0
-        synchronized(activeProcessingDeadlines) {
-            activeProcessingDeadlines.clear()
-            activeProcessingCount.set(0)
+            token = cleanToken
+            cookies = rawCookies
+            tokenExpiryMs = SingularityProtocol.extractTokenExpiryMs(cleanToken)
+            consecutiveErrors.set(0)
+            wsAFailures.set(0)
+            wsBFailures.set(0)
+            renewalBlockedByAuth.set(false)
+
+            if (!isRenewal) {
+                sessionGen.incrementAndGet()
+                lastRenewalAttemptMs.set(0L)
+                isPaused.set(true)
+                claimsToday.set(0)
+                sessionWinsCount.set(0)
+                totalFiatClaimed = 0.0
+                synchronized(activeProcessingDeadlines) {
+                    activeProcessingDeadlines.clear()
+                    activeProcessingCount.set(0)
+                }
+                minutePaceUntilMs.set(0L)
+            }
+            shouldPersistRunning = !isPaused.get()
         }
-        consecutiveErrors.set(0)
-        minutePaceUntilMs.set(0L)
 
         relayTokenToRenderAsync()
-        persistSession(wasRunning = false)
+        persistSession(wasRunning = shouldPersistRunning)
         scheduleTokenRenewal()
         initWebSockets()
-        warmHttp2ConnectionAsync()
+        if (!isRenewal || claimPool.connectionCount() == 0) {
+            warmHttp2ConnectionAsync(force = claimPool.connectionCount() == 0)
+        }
         startTransportMaintenance()
         val snap = getStatusSnapshot()
         notifySnapshot()
@@ -601,7 +662,7 @@ class SingularityEngine(
         isPaused.set(true)
 
         if (tokenExpiryMs <= System.currentTimeMillis() + 120_000L && !username.isNullOrBlank() && !password.isNullOrBlank()) {
-            executor.execute { renewTokenOverlapping() }
+            try { ioExecutor.execute { try { renewTokenOverlapping() } catch (_: Exception) {} } } catch (_: Exception) {}
         } else {
             scheduleTokenRenewal()
         }
@@ -639,13 +700,19 @@ class SingularityEngine(
     }
 
     fun stopEngine(): SingularityStatusSnapshot {
+        return pauseInternal(emitIdleNotice = true)
+    }
+
+    private fun pauseInternal(emitIdleNotice: Boolean): SingularityStatusSnapshot {
         isPaused.set(true)
         lastReflexMs.set(0L)
         persistSession(wasRunning = false)
-        for (future in pendingJitterTasks) {
-            future.cancel(false)
+        synchronized(pendingJitterTasks) {
+            for (future in pendingJitterTasks) {
+                future.cancel(false)
+            }
+            pendingJitterTasks.clear()
         }
-        pendingJitterTasks.clear()
         queuedSpacingIds.clear()
         for ((_, future) in reprobeTimers) {
             future.cancel(false)
@@ -660,7 +727,9 @@ class SingularityEngine(
         inFlight.clear()
         recentOrders.clear()
 
-        listener?.onEngineNotice(SliderHealth.IDLE, "Standby")
+        if (emitIdleNotice) {
+            listener?.onEngineNotice(SliderHealth.IDLE, "Standby")
+        }
         notifySnapshot()
         return getStatusSnapshot()
     }
@@ -701,6 +770,9 @@ class SingularityEngine(
     }
 
     fun logout(): SingularityStatusSnapshot {
+        synchronized(sessionLock) {
+            sessionGen.incrementAndGet()
+        }
         stopEngine()
         renewalTask?.cancel(false)
         renewalTask = null
@@ -723,6 +795,8 @@ class SingularityEngine(
             activeProcessingCount.set(0)
         }
         lastSnapshotFetchMs.set(0L)
+        lastRenewalAttemptMs.set(0L)
+        renewalBlockedByAuth.set(false)
         consecutiveErrors.set(0)
         minutePaceUntilMs.set(0L)
         simultaneousCooldownUntilMs.set(0L)
@@ -753,6 +827,7 @@ class SingularityEngine(
         claimPool.evictAll()
         try { claimDispatcher.executorService.shutdownNow() } catch (_: Exception) {}
         claimScheduler.shutdownNow()
+        ioExecutor.shutdownNow()
         executor.shutdownNow()
     }
 
@@ -827,8 +902,12 @@ class SingularityEngine(
         val jitterDelayMs = Random.nextLong(0, 45_000L)
         keepaliveTask = executor.scheduleAtFixedRate({
             try {
-                val req = Request.Builder().url("$origin/ping").get().build()
-                httpClient.newCall(req).execute().close()
+                ioExecutor.execute {
+                    try {
+                        val req = Request.Builder().url("$origin/ping").get().build()
+                        httpClient.newCall(req).execute().close()
+                    } catch (_: Exception) {}
+                }
             } catch (_: Exception) {}
         }, 0, SingularityConfig.RENDER_KEEPALIVE_INTERVAL_MS + jitterDelayMs, TimeUnit.MILLISECONDS)
     }
@@ -868,22 +947,86 @@ class SingularityEngine(
         })
     }
 
-    private fun scheduleTokenRenewal() {
+    internal fun computeTokenRenewalDelayMs(msLeft: Long): Long {
+        return when {
+            msLeft > 20 * 60 * 1000L -> msLeft - 15 * 60 * 1000L
+            msLeft > 60_000L -> (msLeft * 0.75).toLong().coerceAtLeast(60_000L)
+            else -> 60_000L
+        }
+    }
+
+    private fun scheduleTokenRenewal(overrideDelayMs: Long? = null) {
         renewalTask?.cancel(false)
-        if (username.isNullOrBlank() || password.isNullOrBlank()) return
+        if (isShutdown.get() || renewalBlockedByAuth.get() || username.isNullOrBlank() || password.isNullOrBlank()) return
         val msLeft = tokenExpiryMs - System.currentTimeMillis()
-        val delayMs = (msLeft - 15 * 60 * 1000L).coerceAtLeast(10_000L)
+        val delayMs = overrideDelayMs?.coerceAtLeast(1_000L) ?: computeTokenRenewalDelayMs(msLeft)
         renewalTask = executor.schedule({
-            renewTokenOverlapping()
+            try {
+                ioExecutor.execute {
+                    try { renewTokenOverlapping() } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
         }, delayMs, TimeUnit.MILLISECONDS)
     }
 
-    private fun renewTokenOverlapping() {
-        val u = username ?: return
-        val p = password ?: return
-        val res = loginWithCredentials(u, p, totpCode)
-        if (!res.ok) {
-            listener?.onAuthExpired(res.error ?: "Session expired. Please sign in again.")
+    internal fun renewTokenOverlapping(): Boolean {
+        val u = username ?: return false
+        val p = password ?: return false
+        if (isShutdown.get() || token.isNullOrBlank() || renewalBlockedByAuth.get()) return false
+        if (!isRenewingToken.compareAndSet(false, true)) return false
+        lastRenewalAttemptMs.set(System.currentTimeMillis())
+        val expectedGen = sessionGen.get()
+        return try {
+            val res = loginWithCredentials(
+                u,
+                p,
+                totpCode,
+                isRenewal = true,
+                expectedSessionGen = expectedGen
+            )
+            if (isShutdown.get() || token.isNullOrBlank() || sessionGen.get() != expectedGen) {
+                return false
+            }
+            if (!res.ok) {
+                val now = System.currentTimeMillis()
+                val tokenStillValid = tokenExpiryMs > now + 5_000L
+                val transientFailure = res.isNetworkError || res.statusCode == 0 ||
+                    res.statusCode >= 500 || res.statusCode == 429 ||
+                    res.statusCode == 408 || res.statusCode == 425
+                if (transientFailure) {
+                    listener?.onEngineNotice(SliderHealth.INFO, "Session refresh delayed — retrying shortly.")
+                    val retryMs = if (tokenExpiryMs - now > 300_000L) 60_000L else 30_000L
+                    scheduleTokenRenewal(retryMs)
+                    return false
+                }
+                val is2fa = res.requires2fa || !totpCode.isNullOrBlank()
+                if (tokenStillValid) {
+                    if (is2fa) {
+                        renewalBlockedByAuth.set(true)
+                        listener?.onEngineNotice(
+                            SliderHealth.INFO,
+                            "Session refresh needs a new 2FA code when it expires — continuing."
+                        )
+                    } else {
+                        listener?.onEngineNotice(
+                            SliderHealth.INFO,
+                            "Session refresh warning — continuing with current session."
+                        )
+                        val waitMs = min(10 * 60_000L, maxOf(60_000L, tokenExpiryMs - now - 60_000L))
+                        scheduleTokenRenewal(waitMs)
+                    }
+                    return false
+                }
+                if (is2fa) {
+                    renewalBlockedByAuth.set(true)
+                }
+                pauseInternal(emitIdleNotice = false)
+                listener?.onAuthExpired(res.error ?: "Session expired. Please sign in again.")
+                return false
+            }
+            true
+        } finally {
+            isRenewingToken.set(false)
         }
     }
 
@@ -892,19 +1035,23 @@ class SingularityEngine(
     }
 
     private fun initWebSockets() {
-        closeWebSockets()
-        if (token.isNullOrBlank()) return
-        wsLastMessageMs.set(System.currentTimeMillis())
-        connectSocketSlot("A")
-        if (SingularityConfig.DUAL_WEBSOCKET_ENABLED) {
-            wsLaunchBTask = executor.schedule({ connectSocketSlot("B") }, 800L + Random.nextLong(0, 400L), TimeUnit.MILLISECONDS)
-        }
-        wsHealthTask = executor.scheduleAtFixedRate({
-            if (token.isNullOrBlank()) return@scheduleAtFixedRate
-            if (isWebSocketStale()) {
-                initWebSockets()
+        synchronized(wsLock) {
+            closeWebSocketsLocked()
+            if (isShutdown.get() || token.isNullOrBlank()) return
+            wsLastMessageMs.set(System.currentTimeMillis())
+            connectSocketSlot("A")
+            if (SingularityConfig.DUAL_WEBSOCKET_ENABLED) {
+                wsLaunchBTask = executor.schedule({ connectSocketSlot("B") }, 800L + Random.nextLong(0, 400L), TimeUnit.MILLISECONDS)
             }
-        }, WS_HEALTH_CHECK_INTERVAL_SEC, WS_HEALTH_CHECK_INTERVAL_SEC, TimeUnit.SECONDS)
+            wsHealthTask = executor.scheduleAtFixedRate({
+                try {
+                    if (isShutdown.get() || token.isNullOrBlank()) return@scheduleAtFixedRate
+                    if (isWebSocketStale()) {
+                        initWebSockets()
+                    }
+                } catch (_: Exception) {}
+            }, WS_HEALTH_CHECK_INTERVAL_SEC, WS_HEALTH_CHECK_INTERVAL_SEC, TimeUnit.SECONDS)
+        }
     }
 
     internal fun fetchInitialMarketSnapshotIfWsDown(now: Long = System.currentTimeMillis()): Boolean {
@@ -921,7 +1068,7 @@ class SingularityEngine(
 
         val ep = engineEpoch.get()
         try {
-            executor.execute {
+            ioExecutor.execute {
                 try {
                     if (isShutdown.get() || isPaused.get() || engineEpoch.get() != ep ||
                         wsAConnected.get() || wsBConnected.get()
@@ -1019,7 +1166,9 @@ class SingularityEngine(
         transportMaintTask?.cancel(false)
         if (isShutdown.get() || token.isNullOrBlank()) return
         transportMaintTask = executor.scheduleAtFixedRate({
-            maintainClaimTransportOnce()
+            try {
+                maintainClaimTransportOnce()
+            } catch (_: Exception) {}
         }, TRANSPORT_MAINT_INTERVAL_SEC, TRANSPORT_MAINT_INTERVAL_SEC, TimeUnit.SECONDS)
     }
 
@@ -1044,7 +1193,7 @@ class SingularityEngine(
         if (!isH2Warming.compareAndSet(false, true)) return
         lastH2WarmMs.set(now)
         try {
-            executor.execute {
+            ioExecutor.execute {
                 try {
                     val warmPath = "/pwa/app/buy"
                     if (SingularityProtocol.isForbiddenExchangePath(warmPath)) return@execute
@@ -1067,16 +1216,24 @@ class SingularityEngine(
     }
 
     private fun connectSocketSlot(slot: String) {
-        val currentToken = token ?: return
         val isA = slot == "A"
-        if (isA) {
-            wsPingTaskA?.cancel(false)
-            wsPingTaskA = null
-            wsA?.cancel()
-        } else {
-            wsPingTaskB?.cancel(false)
-            wsPingTaskB = null
-            wsB?.cancel()
+        val currentToken: String
+        val gen: Int
+        synchronized(wsLock) {
+            if (isShutdown.get()) return
+            currentToken = token ?: return
+            gen = if (isA) wsGenA.incrementAndGet() else wsGenB.incrementAndGet()
+            if (isA) {
+                wsPingTaskA?.cancel(false)
+                wsPingTaskA = null
+                wsA?.cancel()
+                wsA = null
+            } else {
+                wsPingTaskB?.cancel(false)
+                wsPingTaskB = null
+                wsB?.cancel()
+                wsB = null
+            }
         }
 
         val wsSchemeOrigin = targetOrigin.replaceFirst(Regex("^http"), "ws")
@@ -1090,30 +1247,35 @@ class SingularityEngine(
             .header("Accept-Language", "en-US,en;q=0.9")
         cookies?.let { reqBuilder.header("Cookie", it) }
 
-        lateinit var sockRef: WebSocket
-        sockRef = wsHttpClient.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
+        val newSock = wsHttpClient.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
+            private fun isCurrentSocket(): Boolean {
+                return (if (isA) wsGenA.get() else wsGenB.get()) == gen
+            }
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 response.close()
-                if ((if (isA) wsA else wsB) !== sockRef) return
-                if (isA) {
-                    wsAConnected.set(true)
-                    wsAFailures.set(0)
-                } else {
-                    wsBConnected.set(true)
-                    wsBFailures.set(0)
-                }
-                wsLastMessageMs.set(System.currentTimeMillis())
-                val pingTask = executor.scheduleAtFixedRate({
-                    if ((if (isA) wsA else wsB) === sockRef) {
-                        try { sockRef.send("ping") } catch (_: Exception) {}
+                synchronized(wsLock) {
+                    if (!isCurrentSocket()) return
+                    if (isA) {
+                        wsAConnected.set(true)
+                        wsAFailures.set(0)
+                    } else {
+                        wsBConnected.set(true)
+                        wsBFailures.set(0)
                     }
-                }, SingularityConfig.WS_PING_INTERVAL_MS, SingularityConfig.WS_PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
-                if (isA) {
-                    wsPingTaskA?.cancel(false)
-                    wsPingTaskA = pingTask
-                } else {
-                    wsPingTaskB?.cancel(false)
-                    wsPingTaskB = pingTask
+                    wsLastMessageMs.set(System.currentTimeMillis())
+                    val pingTask = executor.scheduleAtFixedRate({
+                        if (isCurrentSocket()) {
+                            try { webSocket.send("ping") } catch (_: Exception) {}
+                        }
+                    }, SingularityConfig.WS_PING_INTERVAL_MS, SingularityConfig.WS_PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                    if (isA) {
+                        wsPingTaskA?.cancel(false)
+                        wsPingTaskA = pingTask
+                    } else {
+                        wsPingTaskB?.cancel(false)
+                        wsPingTaskB = pingTask
+                    }
                 }
                 if (!isPaused.get()) {
                     listener?.onEngineNotice(SliderHealth.HEALTHY, "Active")
@@ -1122,23 +1284,25 @@ class SingularityEngine(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if ((if (isA) wsA else wsB) !== sockRef) return
+                if (!isCurrentSocket()) return
                 handleWsRaw(text, webSocket)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 response?.close()
-                if ((if (isA) wsA else wsB) !== sockRef) return
-                if (isA) {
-                    wsPingTaskA?.cancel(false)
-                    wsPingTaskA = null
-                    wsAConnected.set(false)
-                    wsAFailures.incrementAndGet()
-                } else {
-                    wsPingTaskB?.cancel(false)
-                    wsPingTaskB = null
-                    wsBConnected.set(false)
-                    wsBFailures.incrementAndGet()
+                synchronized(wsLock) {
+                    if (!isCurrentSocket()) return
+                    if (isA) {
+                        wsPingTaskA?.cancel(false)
+                        wsPingTaskA = null
+                        wsAConnected.set(false)
+                        wsAFailures.incrementAndGet()
+                    } else {
+                        wsPingTaskB?.cancel(false)
+                        wsPingTaskB = null
+                        wsBConnected.set(false)
+                        wsBFailures.incrementAndGet()
+                    }
                 }
                 if (!isPaused.get() && !wsAConnected.get() && !wsBConnected.get()) {
                     listener?.onEngineNotice(SliderHealth.INFO, "Reconnecting live connection...")
@@ -1148,40 +1312,61 @@ class SingularityEngine(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if ((if (isA) wsA else wsB) !== sockRef) return
-                if (isA) {
-                    wsPingTaskA?.cancel(false)
-                    wsPingTaskA = null
-                    wsAConnected.set(false)
-                } else {
-                    wsPingTaskB?.cancel(false)
-                    wsPingTaskB = null
-                    wsBConnected.set(false)
+                synchronized(wsLock) {
+                    if (!isCurrentSocket()) return
+                    if (isA) {
+                        wsPingTaskA?.cancel(false)
+                        wsPingTaskA = null
+                        wsAConnected.set(false)
+                    } else {
+                        wsPingTaskB?.cancel(false)
+                        wsPingTaskB = null
+                        wsBConnected.set(false)
+                    }
                 }
                 notifySnapshot()
                 scheduleSocketReconnect(slot)
             }
         })
 
-        if (isA) wsA = sockRef else wsB = sockRef
+        synchronized(wsLock) {
+            if ((if (isA) wsGenA.get() else wsGenB.get()) == gen) {
+                if (isA) wsA = newSock else wsB = newSock
+            } else {
+                newSock.cancel()
+            }
+        }
     }
 
-    private fun scheduleSocketReconnect(slot: String) {
-        if (token.isNullOrBlank()) return
+    private fun scheduleSocketReconnect(slot: String, allowRenewal: Boolean = true) {
+        if (isShutdown.get() || token.isNullOrBlank()) return
         val isA = slot == "A"
         val failures = if (isA) wsAFailures.get() else wsBFailures.get()
-        if (isA && failures >= 2 && !username.isNullOrBlank() && !password.isNullOrBlank() &&
+        val now = System.currentTimeMillis()
+        if (allowRenewal && isA && failures >= 2 &&
+            !renewalBlockedByAuth.get() &&
+            !username.isNullOrBlank() && !password.isNullOrBlank() &&
+            (now - lastRenewalAttemptMs.get() >= renewalCooldownMs) &&
             isReauthenticatingWs.compareAndSet(false, true)
         ) {
-            executor.execute {
-                try {
-                    renewTokenOverlapping()
-                } finally {
-                    wsAFailures.set(0)
-                    isReauthenticatingWs.set(false)
+            try {
+                ioExecutor.execute {
+                    var renewed = false
+                    try {
+                        renewed = renewTokenOverlapping()
+                    } catch (_: Exception) {
+                    } finally {
+                        if (renewed) wsAFailures.set(0)
+                        isReauthenticatingWs.set(false)
+                    }
+                    if (!renewed && !isShutdown.get() && !token.isNullOrBlank()) {
+                        scheduleSocketReconnect(slot, allowRenewal = false)
+                    }
                 }
+                return
+            } catch (_: Exception) {
+                isReauthenticatingWs.set(false)
             }
-            return
         }
 
         val baseDelayMs = if (failures > 0) {
@@ -1192,25 +1377,42 @@ class SingularityEngine(
         val jitterFactor = 0.6 + Random.nextDouble() * 0.8
         val delayMs = (baseDelayMs * jitterFactor).roundToLong().coerceAtLeast(1000L)
 
-        val task = executor.schedule({ connectSocketSlot(slot) }, delayMs, TimeUnit.MILLISECONDS)
-        if (isA) {
-            wsReconnectTaskA?.cancel(false)
-            wsReconnectTaskA = task
-        } else {
-            wsReconnectTaskB?.cancel(false)
-            wsReconnectTaskB = task
-        }
+        try {
+            synchronized(wsLock) {
+                if (isShutdown.get() || token.isNullOrBlank()) return
+                val task = executor.schedule({ connectSocketSlot(slot) }, delayMs, TimeUnit.MILLISECONDS)
+                if (isA) {
+                    wsReconnectTaskA?.cancel(false)
+                    wsReconnectTaskA = task
+                } else {
+                    wsReconnectTaskB?.cancel(false)
+                    wsReconnectTaskB = task
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     private fun closeWebSockets() {
+        synchronized(wsLock) {
+            closeWebSocketsLocked()
+        }
+    }
+
+    private fun closeWebSocketsLocked() {
+        wsGenA.incrementAndGet()
+        wsGenB.incrementAndGet()
         wsReconnectTaskA?.cancel(false)
         wsReconnectTaskB?.cancel(false)
+        wsReconnectTaskA = null
+        wsReconnectTaskB = null
         wsPingTaskA?.cancel(false)
         wsPingTaskB?.cancel(false)
         wsPingTaskA = null
         wsPingTaskB = null
         wsLaunchBTask?.cancel(false)
+        wsLaunchBTask = null
         wsHealthTask?.cancel(false)
+        wsHealthTask = null
         wsA?.cancel()
         wsB?.cancel()
         wsA = null
@@ -1249,13 +1451,22 @@ class SingularityEngine(
 
     private fun schedulePendingJitterTask(delayMs: Long, block: () -> Unit) {
         val taskRef = AtomicReference<ScheduledFuture<*>?>(null)
+        val finished = AtomicBoolean(false)
         val future = claimScheduler.schedule({
-            taskRef.get()?.let { pendingJitterTasks.remove(it) }
-            block()
+            try {
+                block()
+            } finally {
+                synchronized(pendingJitterTasks) {
+                    finished.set(true)
+                    taskRef.get()?.let { pendingJitterTasks.remove(it) }
+                }
+            }
         }, delayMs, TimeUnit.MILLISECONDS)
-        taskRef.set(future)
-        if (!future.isDone) {
-            pendingJitterTasks.add(future)
+        synchronized(pendingJitterTasks) {
+            taskRef.set(future)
+            if (!finished.get() && !future.isDone) {
+                pendingJitterTasks.add(future)
+            }
         }
     }
 
@@ -1488,7 +1699,8 @@ class SingularityEngine(
         val t0 = System.nanoTime()
         val request = buildClaimRequest(orderId, tok)
 
-        claimHttpClient.newCall(request).enqueue(object : Callback {
+        try {
+            claimHttpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 val wasQuarantined = quarantinedInFlight.remove(orderId) != null
                 inFlight.remove(orderId)
@@ -1504,17 +1716,40 @@ class SingularityEngine(
             }
 
             override fun onResponse(call: Call, response: Response) {
-                val status = response.code
-                val respText = response.body?.string().orEmpty()
-                response.close()
+                var status = 0
+                var respText = ""
+                var readFailed = false
+                var wasQuarantined = false
+                try {
+                    response.use { res ->
+                        status = res.code
+                        respText = res.body?.string().orEmpty()
+                    }
+                } catch (_: IOException) {
+                    readFailed = true
+                } finally {
+                    wasQuarantined = quarantinedInFlight.remove(orderId) != null
+                    inFlight.remove(orderId)
+                }
+
+                if (readFailed) {
+                    failedIds[orderId] = System.currentTimeMillis() + 5000L
+                    warmHttp2ConnectionAsync(force = true)
+                    if (!wasQuarantined && !isPaused.get()) {
+                        listener?.onEngineNotice(SliderHealth.INFO, "Connection hiccup — refreshed route and continuing.")
+                    }
+                    return
+                }
 
                 val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                val wasQuarantined = quarantinedInFlight.remove(orderId) != null
-                inFlight.remove(orderId)
-
                 handleClaimHttpResponse(orderId, fiatAmount, status, respText, latencyMs, wasQuarantined)
             }
         })
+        } catch (_: RuntimeException) {
+            quarantinedInFlight.remove(orderId)
+            inFlight.remove(orderId)
+            return false
+        }
         return true
     }
 
@@ -1565,11 +1800,14 @@ class SingularityEngine(
         val lower = respText.lowercase()
         val errCode = (bodyJson?.optString("error") ?: bodyJson?.optString("code") ?: "").trim().uppercase()
         val rawMsg = (bodyJson?.optString("message") ?: "").trim()
+        val isKnownNonAuthStatus = status == 409 || status == 423 || status == 424 || status == 429 || status >= 500
         val isAuthErr = status == 401 ||
             status == 403 ||
-            lower.contains("unauthorized") ||
-            lower.contains("invalid token") ||
-            lower.contains("jwt")
+            (!isKnownNonAuthStatus && (
+                lower.contains("unauthorized") ||
+                lower.contains("invalid token") ||
+                lower.contains("jwt")
+            ))
         val isDebounce = status == 429 && (errCode == "ERROR_DEBOUNCE" || lower.contains("processed"))
         val isTakenOrClosed = !isAuthErr && (
             status == 409 ||
@@ -1599,6 +1837,7 @@ class SingularityEngine(
         )
 
         if (isDebounce) {
+            consecutiveErrors.set(0)
             val attempts = (debounceAttempts[orderId] ?: 0) + 1
             debounceAttempts[orderId] = attempts
             if (attempts <= SingularityConfig.MAX_DEBOUNCE_ATTEMPTS) {
@@ -1623,12 +1862,14 @@ class SingularityEngine(
             }
             pivotToNextOrder(orderId)
         } else if (isTakenOrClosed) {
+            consecutiveErrors.set(0)
             reprobeTimers.remove(orderId)?.cancel(false)
             debounceAttempts.remove(orderId)
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
             listener?.onEngineNotice(SliderHealth.INFO, "Payout already accepted by another trader.")
             pivotToNextOrder(orderId)
         } else if (status == 429) {
+            consecutiveErrors.set(0)
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
             listener?.onEngineNotice(SliderHealth.INFO, "High activity — skipped payout and continuing.")
             pivotToNextOrder(orderId)
@@ -1637,12 +1878,14 @@ class SingularityEngine(
             listener?.onEngineNotice(SliderHealth.INFO, "Temporary server hiccup — continuing.")
             pivotToNextOrder(orderId)
         } else if (isLimitOrBalance) {
+            consecutiveErrors.set(0)
             failedIds[orderId] = System.currentTimeMillis() + 60_000L
             val amtLabel = if (fiatAmount > 0.0) " (₹${fiatAmount.toLong()})" else ""
             val tag = errCode.takeIf { it.isNotEmpty() }?.let { " [$it]" } ?: ""
             listener?.onEngineNotice(SliderHealth.INFO, "Payout outside account limit$amtLabel$tag — skipped.")
             pivotToNextOrder(orderId)
         } else if (status == 424 || errCode == "ERROR_PAYOUT_ALREADY_PROCESSED" || lower.contains("simultaneous")) {
+            consecutiveErrors.set(0)
             reprobeTimers.remove(orderId)?.cancel(false)
             debounceAttempts.remove(orderId)
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
@@ -1654,13 +1897,20 @@ class SingularityEngine(
             if (errCount >= 4) {
                 stopEngine()
                 listener?.onEngineNotice(SliderHealth.FATAL, "Your session could not be verified. Please contact the developer.")
-            } else if (!username.isNullOrBlank() && !password.isNullOrBlank()) {
+            } else if (!renewalBlockedByAuth.get() && !username.isNullOrBlank() && !password.isNullOrBlank()) {
                 listener?.onEngineNotice(SliderHealth.INFO, "Refreshing session...")
-                executor.execute { renewTokenOverlapping() }
+                try {
+                    ioExecutor.execute {
+                        try { renewTokenOverlapping() } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {}
             } else {
                 listener?.onEngineNotice(SliderHealth.INFO, "Session verification warning ($errCount/4) — continuing.")
             }
         } else {
+            if (status in 400..499) {
+                consecutiveErrors.set(0)
+            }
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
             val shortDetail = (errCode.takeIf { it.isNotEmpty() } ?: rawMsg)
                 .replace(Regex("[\\r\\n]+"), " ")
