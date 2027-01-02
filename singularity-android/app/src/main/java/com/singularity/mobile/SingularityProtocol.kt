@@ -11,13 +11,14 @@ sealed class WsEvent {
     data object Pong : WsEvent()
     data class OrderNew(val id: String, val fiatAmount: Double) : WsEvent()
     data class OrderTaken(val id: String) : WsEvent()
-    data object OrderSettled : WsEvent()
+    data class OrderSettled(val id: String? = null) : WsEvent()
     data object Ignore : WsEvent()
 }
 
 object SingularityProtocol {
     private val jwtRegex = Regex("([A-Za-z0-9\\-_=]{20,}\\.[A-Za-z0-9\\-_=]{20,}\\.[A-Za-z0-9\\-_=]{20,})")
     private val numRegex = Regex("^[-+]?[0-9]*\\.?[0-9]+")
+    private val filterNumRegex = Regex("^([+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:e[+-]?\\d+)?)\\s*(k|lac|lakh|l|m)?\\s*(\\+)?$")
     private val cookieAttrNames = setOf(
         "path", "domain", "expires", "max-age", "secure", "httponly",
         "samesite", "priority", "partitioned"
@@ -147,16 +148,27 @@ object SingularityProtocol {
             if (trimmed == "max" || trimmed == "unlimited" || trimmed == "inf" || trimmed == "∞" || trimmed == "none") {
                 return if (treatBlankAsZero) 0L else null
             }
-            val multiplier = when {
-                trimmed.endsWith("k") -> 1_000.0
-                trimmed.endsWith("lac") || trimmed.endsWith("lakh") || trimmed.endsWith("l") -> 100_000.0
-                trimmed.endsWith("m") -> 1_000_000.0
+            val normalized = trimmed
+                .replace(Regex("^(?:₹|rs\\.?|inr)\\s*"), "")
+                .replace(",", "")
+                .replace("_", "")
+                .trim()
+            if (normalized.isEmpty()) return if (treatBlankAsZero) 0L else null
+            val match = filterNumRegex.matchEntire(normalized) ?: return null
+            val hasTrailingPlus = match.groupValues[3].isNotEmpty()
+            if (hasTrailingPlus && treatBlankAsZero) return null
+            val base = match.groupValues[1].toDoubleOrNull() ?: return null
+            if (!base.isFinite() || base < 0.0) return null
+            val unit = match.groupValues[2]
+            val multiplier = when (unit) {
+                "k" -> 1_000.0
+                "lac", "lakh", "l" -> 100_000.0
+                "m" -> 1_000_000.0
                 else -> 1.0
             }
-            val cleaned = trimmed.replace(Regex("[^0-9.]"), "").trim()
-            if (cleaned.isEmpty()) return if (treatBlankAsZero) 0L else null
-            val base = cleaned.toDoubleOrNull() ?: return null
-            return (base * multiplier).toLong()
+            val scaled = base * multiplier
+            if (!scaled.isFinite() || scaled > 1e15) return null
+            return (scaled + 1e-9).toLong()
         }
 
         val pMin = parseLongOrNull(rawMin, treatBlankAsZero = false)
@@ -309,8 +321,19 @@ object SingularityProtocol {
                     return if (!takenId.isNullOrEmpty()) WsEvent.OrderTaken(takenId) else WsEvent.Ignore
                 }
 
+                fun extractOrderId(): String? {
+                    val rawId = d?.optString("payoutId", "")?.ifEmpty {
+                        p?.optString("id", "")?.ifEmpty {
+                            p.optString("payoutId", "").ifEmpty { d.optString("id", "") }
+                        }
+                    }?.ifEmpty {
+                        parsed.optString("payoutId", "").ifEmpty { parsed.optString("id", "") }
+                    }
+                    return rawId?.trim()?.ifEmpty { null }
+                }
+
                 if (typeUpper in settledTypeNames) {
-                    return WsEvent.OrderSettled
+                    return WsEvent.OrderSettled(extractOrderId())
                 }
 
                 if (typeUpper == "PAYOUT_LIMIT_CHANGED") {
@@ -322,7 +345,7 @@ object SingularityProtocol {
                 } ?: parsed.optString("status", "")).trim().uppercase()
 
                 if (statusUpper in settledStatusNames) {
-                    return WsEvent.OrderSettled
+                    return WsEvent.OrderSettled(extractOrderId())
                 }
                 if (statusUpper == "TAKEN" || statusUpper == "ACCEPTED_BY_ANOTHER_TRADER") {
                     val takenId = d?.optString("payoutId", "")?.ifEmpty {

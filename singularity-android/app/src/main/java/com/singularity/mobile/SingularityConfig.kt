@@ -26,7 +26,7 @@ object SingularityConfig {
     const val JITTER_MAX_MS = 45L
     const val MIN_CLAIM_SPACING_MS = 100L
     const val MAX_CLAIMS_PER_MINUTE = 45
-    const val CLAIM_TIMEOUT_MS = 2000L
+    const val CLAIM_TIMEOUT_MS = 3000L
     const val WS_PING_INTERVAL_MS = 15_000L
     const val RATE_LIMIT_COOLDOWN_MS = 30_000L
     const val SERVER_BACKOFF_MS = 20_000L

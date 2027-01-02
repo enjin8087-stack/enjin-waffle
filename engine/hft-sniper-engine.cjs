@@ -2783,6 +2783,18 @@ class HftSniperEngine {
                         ))
                     );
 
+                    const errCode = String(body?.error || body?.code || '').trim().toUpperCase();
+                    const isMaxSimultaneous = !isAuthOrTokenError && (
+                        errCode === 'ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED' ||
+                        (statusCode === 424 && errCode !== 'ERROR_COMMON' && errCode !== 'ERROR_PAYOUT_ALREADY_PROCESSED' &&
+                            (lowerResp.includes('max_simultaneous') || lowerResp.includes('simultaneous')))
+                    );
+                    const isOrderLocked = !isAuthOrTokenError && (
+                        (statusCode === 424 && errCode === 'ERROR_COMMON') ||
+                        lowerResp.includes("can't load search request with lock")
+                    );
+                    const isAlreadyProcessed = !isAuthOrTokenError && !isDebounce && errCode === 'ERROR_PAYOUT_ALREADY_PROCESSED';
+
                     if (isDebounce) {
                         const attempts = (this.debounceAttempts.get(orderId) || 0) + 1;
                         this.debounceAttempts.set(orderId, attempts);
@@ -2874,17 +2886,70 @@ class HftSniperEngine {
                         this.recordTransaction(orderId, fiatAmount, 'HELD', Number(latency), 'Exchange single-order tier reached');
                         this.log('CLAIM:NOTICE', `Exchange single-order tier reached on ${orderId.slice(0, 8)} (₹${fiatAmount}). Order discarded.`);
                         this.pivotToNextOrder(orderId);
-                    } else if (statusCode === 424 || String(body?.message || '').toLowerCase().includes('simultaneous') || responseData.toLowerCase().includes('simultaneous')) {
-                        // Discard this specific order and cool down for 15s so wire is not hammered while order processes
+                    } else if (isMaxSimultaneous) {
+                        if (this.reprobeTimers.has(orderId)) {
+                            clearTimeout(this.reprobeTimers.get(orderId));
+                            this.reprobeTimers.delete(orderId);
+                        }
+                        this.debounceAttempts.delete(orderId);
                         this.failedIds.set(orderId, Date.now() + 60000);
                         this.simultaneousCooldownUntil = Date.now() + 15000;
-                        this.recordTransaction(orderId, fiatAmount, 'HELD', Number(latency), 'Simultaneous active order limit');
-                        this.log('CLAIM:LIMIT', `⚠️ Order ${orderId.slice(0, 8)} reported simultaneous limit (${latency}ms). Cooling for 15s to let active processing order settle.`);
+                        this.recordTransaction(orderId, fiatAmount, 'HELD', Number(latency), 'Max simultaneous payouts reached');
+                        this.log('CLAIM:LIMIT', `⚠️ Max simultaneous payouts reached on ${orderId.slice(0, 8)} (${latency}ms). Cooling for 15s to let active processing order settle.`);
                         this.broadcastSse({
                             type: 'SIMULTANEOUS_LIMIT',
                             orderId,
                             cooldownSec: 15,
-                            message: `Simultaneous limit on ${orderId.slice(0, 8)} (${latency}ms). Account has active order in processing.`
+                            message: 'Max simultaneous payouts reached — finish active payout first.'
+                        });
+                    } else if (isOrderLocked) {
+                        if (this.reprobeTimers.has(orderId)) {
+                            clearTimeout(this.reprobeTimers.get(orderId));
+                            this.reprobeTimers.delete(orderId);
+                        }
+                        this.debounceAttempts.delete(orderId);
+                        this.failedIds.set(orderId, Date.now() + 30000);
+                        this.recordTransaction(orderId, fiatAmount, 'HELD', Number(latency), 'Order locked (DB contention)');
+                        this.log('CLAIM:LOCK', `⚠️ Order ${orderId.slice(0, 8)} locked (DB contention, ${latency}ms). Skipping without global cooldown.`);
+                        this.broadcastSse({
+                            type: 'ENGINE_NOTICE',
+                            health: 'INFO',
+                            orderId,
+                            message: 'Order locked (DB contention) — skipping.'
+                        });
+                        this.pivotToNextOrder(orderId);
+                    } else if (isAlreadyProcessed) {
+                        if (this.reprobeTimers.has(orderId)) {
+                            clearTimeout(this.reprobeTimers.get(orderId));
+                            this.reprobeTimers.delete(orderId);
+                        }
+                        this.debounceAttempts.delete(orderId);
+                        this.failedIds.set(orderId, Date.now() + 30000);
+                        this.recordTransaction(orderId, fiatAmount, 'CONTESTED', Number(latency), 'Payout already processed');
+                        this.log('CLAIM:PROCESSED', `⚡ Order ${orderId.slice(0, 8)} already processed (${latency}ms). Moving to next without global cooldown.`);
+                        this.broadcastSse({
+                            type: 'ENGINE_NOTICE',
+                            health: 'INFO',
+                            orderId,
+                            message: 'Payout already processed — moving to next.'
+                        });
+                        this.pivotToNextOrder(orderId);
+                    } else if (statusCode === 424) {
+                        if (this.reprobeTimers.has(orderId)) {
+                            clearTimeout(this.reprobeTimers.get(orderId));
+                            this.reprobeTimers.delete(orderId);
+                        }
+                        this.debounceAttempts.delete(orderId);
+                        this.failedIds.set(orderId, Date.now() + 30000);
+                        const detail = (errCode || String(body?.message || '').trim()).replace(/[\r\n]+/g, ' ').slice(0, 40);
+                        const tag = detail ? `424: ${detail}` : '424';
+                        this.recordTransaction(orderId, fiatAmount, 'HELD', Number(latency), `Payout not accepted (${tag})`);
+                        this.log('CLAIM:424', `⚠️ Order ${orderId.slice(0, 8)} returned ${tag} (${latency}ms). Moving to next without global cooldown.`);
+                        this.broadcastSse({
+                            type: 'ENGINE_NOTICE',
+                            health: 'INFO',
+                            orderId,
+                            message: `Payout not accepted (${tag}) — moving to next.`
                         });
                         this.pivotToNextOrder(orderId);
                     } else {
@@ -3048,6 +3113,7 @@ class HftSniperEngine {
                         parsed.type === 'PAYOUT_CANCELLED' ||
                         parsed.type === 'PAYOUT_REJECTED' ||
                         parsed.type === 'PAYOUT_PAID') {
+                        this.simultaneousCooldownUntil = 0;
                         if (this.activeProcessingCount > 0) {
                             this.activeProcessingCount = Math.max(0, this.activeProcessingCount - 1);
                             this.log('CABINET:SETTLED', `Order settled (${parsed.type}). Active processing: ${this.activeProcessingCount}/${this.maxProcessingCap}`);

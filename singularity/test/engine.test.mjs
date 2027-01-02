@@ -44,6 +44,21 @@ test('normalizeFilterBounds enforces non-negative ordered INR bounds', () => {
   assert.deepEqual(normalizeFilterBounds('40k', ''), { minAmount: 40000, maxAmount: 0 });
   assert.deepEqual(normalizeFilterBounds('40000', 'max'), { minAmount: 40000, maxAmount: 0 });
   assert.deepEqual(normalizeFilterBounds('40000', undefined, 10000, 100000), { minAmount: 40000, maxAmount: 100000 });
+  // fallbackMax = 0 must NOT snap back to 100000 on null/undefined/invalid max
+  assert.deepEqual(normalizeFilterBounds('40000', null, 10000, 0), { minAmount: 40000, maxAmount: 0 });
+  assert.deepEqual(normalizeFilterBounds('40000', undefined, 10000, 0), { minAmount: 40000, maxAmount: 0 });
+  assert.deepEqual(normalizeFilterBounds('40000', 'abc', 10000, 0), { minAmount: 40000, maxAmount: 0 });
+  // Trailing '+', scientific notation, decimals, currency/commas, and negatives must never silently invert
+  assert.deepEqual(normalizeFilterBounds('40k+', '100k'), { minAmount: 40000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('40k+', ''), { minAmount: 40000, maxAmount: 0 });
+  assert.deepEqual(normalizeFilterBounds('40000', '50k+', 10000, 100000), { minAmount: 40000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('10000', '1e5'), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('1.5e4', '1.15e5'), { minAmount: 15000, maxAmount: 115000 });
+  assert.deepEqual(normalizeFilterBounds('₹10,000.90', '40.5k'), { minAmount: 10000, maxAmount: 40500 });
+  assert.deepEqual(normalizeFilterBounds('10000', '-500', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('-500', '100000', 20000, 100000), { minAmount: 20000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('1.2.3', '10 20', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
+  assert.deepEqual(normalizeFilterBounds('1e999', '1e999', 10000, 100000), { minAmount: 10000, maxAmount: 100000 });
 });
 
 test('SingularityEngine relays ONLY token/account to Render and handles full PC lifecycle', async () => {
@@ -344,13 +359,90 @@ test('Non-fatal payout rejections emit INFO notifications and keep running witho
   assert.equal(engine.dispatchClaimSingleBuffer('order-next0001', 25000, engine.engineEpoch), true);
   engine.inFlight.clear();
 
-  // 424 simultaneous -> INFO notice only, does NOT block next order for 15s
-  engine.handleClaimResponse('order-simul001', 25000, 424, JSON.stringify({ message: 'simultaneous order' }), 10, false);
+  // 424 ERROR_COMMON ("Can't load search request with lock") -> clear notice, NO global simultaneous cooldown, respects spacing on pivot
+  engine.recentOrders.set('ord-pivot-lock', { id: 'ord-pivot-lock', fiatAmount: 25000, timestamp: Date.now() });
+  engine.minClaimSpacingMs = 100;
+  engine.lastClaimDispatchTime = Date.now();
+  engine.handleClaimResponse(
+    'order-lock0001',
+    25000,
+    424,
+    JSON.stringify({ status: 424, error: 'ERROR_COMMON', message: "Can't load search request with lock" }),
+    10,
+    false
+  );
+  assert.equal(engine.isPaused, false);
+  assert.equal(engine.consecutiveErrors, 0);
+  assert.equal(engine.simultaneousCooldownUntil, 0);
+  assert.equal(notices[notices.length - 1].health, 'INFO');
+  assert.equal(notices[notices.length - 1].message, 'Order locked (DB contention) — skipping.');
+  assert.equal(engine.inFlight.size, 0); // NOT bypassed past 100ms spacing
+  assert.equal(engine.queuedSpacingIds.has('ord-pivot-lock'), true);
+  engine.queuedSpacingIds.clear();
+  for (const t of engine.pendingJitterTimers) clearTimeout(t);
+  engine.pendingJitterTimers.clear();
+  engine.recentOrders.delete('ord-pivot-lock');
+  engine.minClaimSpacingMs = 0;
+
+  // 424 ERROR_PAYOUT_ALREADY_PROCESSED -> clear notice, NO global simultaneous cooldown
+  engine.handleClaimResponse(
+    'order-proc0001',
+    25000,
+    424,
+    JSON.stringify({ status: 424, error: 'ERROR_PAYOUT_ALREADY_PROCESSED', message: null }),
+    10,
+    false
+  );
+  assert.equal(engine.isPaused, false);
+  assert.equal(engine.consecutiveErrors, 0);
+  assert.equal(engine.simultaneousCooldownUntil, 0);
+  assert.equal(notices[notices.length - 1].message, 'Payout already processed — moving to next.');
+  assert.equal(engine.dispatchClaimSingleBuffer('order-next0002', 25000, engine.engineEpoch), true);
+  engine.inFlight.clear();
+
+  // Unknown 424 -> safe notice, NO global simultaneous cooldown
+  engine.handleClaimResponse('order-unk42401', 25000, 424, JSON.stringify({ status: 424, error: 'ERROR_OTHER_424' }), 10, false);
+  assert.equal(engine.simultaneousCooldownUntil, 0);
+  assert.equal(notices[notices.length - 1].message, 'Payout not accepted (424: ERROR_OTHER_424) — moving to next.');
+
+  // 424 ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED -> clear notice, engages temporary cooldown, does NOT pivot
+  engine.recentOrders.set('ord-no-pivot', { id: 'ord-no-pivot', fiatAmount: 25000, timestamp: Date.now() });
+  const beforeSim = Date.now();
+  engine.handleClaimResponse(
+    'order-simul001',
+    25000,
+    424,
+    JSON.stringify({ status: 424, error: 'ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED', message: 'Maximum simultaneous payouts reached' }),
+    10,
+    false
+  );
   assert.equal(engine.isPaused, false);
   assert.equal(engine.consecutiveErrors, 0);
   assert.equal(notices[notices.length - 1].health, 'INFO');
-  assert.equal(engine.dispatchClaimSingleBuffer('order-next0002', 25000, engine.engineEpoch), true);
-  engine.inFlight.clear();
+  assert.equal(notices[notices.length - 1].message, 'Max simultaneous payouts reached — finish active payout first.');
+  assert.ok(engine.simultaneousCooldownUntil >= beforeSim + 14000);
+  assert.equal(engine.inFlight.size, 0);
+  assert.equal(engine.dispatchClaimSingleBuffer('order-next0003', 25000, engine.engineEpoch), false);
+  engine.recentOrders.delete('ord-no-pivot');
+
+  // Settlement clears simultaneousCooldownUntil
+  engine.processWebSocketNotification(JSON.stringify({
+    type: 'PAYOUT_CONFIRMED',
+    data: JSON.stringify({ payoutId: 'ord-active001' })
+  }), 'A');
+  assert.equal(engine.simultaneousCooldownUntil, 0);
+
+  // 60s Pacer emits a throttled INFO notice when dropping incoming orders
+  const pacerCountBefore = notices.length;
+  engine.lastPacerNoticeAt = 0;
+  engine.minutePaceCooldownEnabled = true;
+  engine.minutePaceUntil = Date.now() + 45000;
+  engine.enqueueIncomingOrder('ord-pacer-1', 25000);
+  engine.enqueueIncomingOrder('ord-pacer-2', 25000);
+  const pacerNotices = notices.slice(pacerCountBefore).filter((n) => n.message.includes('60s Pacer active'));
+  assert.equal(pacerNotices.length, 1);
+  engine.minutePaceUntil = 0;
+  engine.minutePaceCooldownEnabled = false;
 
   // Non-debounce 429 & 503 & 423 & unrecognized 400 -> INFO notice with safe reason, never pause engine
   engine.handleClaimResponse('order-rate0001', 25000, 429, JSON.stringify({ error: 'TOO_MANY_REQUESTS' }), 10, false);
@@ -1300,5 +1392,64 @@ test('4-order 401 burst during in-flight renewal keeps engine LIVE and completes
     resolveLogin();
     engine.logout();
     await new Promise((resolve) => mockAuth.close(resolve));
+  }
+});
+
+test('PC claim timeout is 3000ms, preserves healthy H2 session, and ignores post-timeout error events', () => {
+  const engine = new SingularityEngine({ port: 0, targetOrigin: 'https://exchange.example', renderUrl: '', sessionFile: null });
+  assert.equal(engine.claimTimeoutMs, 3000);
+
+  let poolInits = 0;
+  let dnsInvalidations = 0;
+  let recordedTimeoutMs = 0;
+  let timeoutCb = null;
+  let reqHandlers = {};
+  engine.initHttp2Session = () => { poolInits += 1; };
+  engine.dnsResolver.invalidate = () => { dnsInvalidations += 1; };
+  engine.h2Pool = [{
+    destroyed: false,
+    closed: false,
+    request: () => ({
+      setTimeout: (ms, cb) => {
+        recordedTimeoutMs = ms;
+        timeoutCb = cb;
+      },
+      close: () => {
+        // Simulate NGHTTP2_CANCEL firing stream error immediately after timeout closes stream
+        reqHandlers.error?.(new Error('stream cancelled'));
+      },
+      end: () => {},
+      on: (ev, cb) => { reqHandlers[ev] = cb; }
+    })
+  }];
+  engine.token = makeFakeJwt('timeout_pc_user');
+  engine.isPaused = false;
+
+  const notices = [];
+  engine.sseClients.add({
+    write(chunk) {
+      if (chunk.startsWith('data: ')) {
+        try {
+          const parsed = JSON.parse(chunk.slice(6).trim());
+          if (parsed.type === 'ENGINE_NOTICE') notices.push(parsed);
+        } catch {}
+      }
+    }
+  });
+
+  try {
+    const before = Date.now();
+    assert.equal(engine.dispatchClaimSingleBuffer('ord-timeout-01', 25000, engine.engineEpoch), true);
+    assert.equal(recordedTimeoutMs, 3000);
+    assert.equal(typeof timeoutCb, 'function');
+
+    timeoutCb();
+    assert.equal(poolInits, 0, 'Healthy H2 session must NOT be recycled on single read timeout');
+    assert.equal(dnsInvalidations, 0, 'Post-timeout cancelled error must NOT invalidate DNS');
+    assert.ok(engine.failedIds.get('ord-timeout-01') >= before + 55000, 'Post-timeout error must NOT overwrite 60s failedIds down to 5s');
+    assert.equal(engine.inFlight.size, 0);
+    assert.match(notices[notices.length - 1].message, /timed out/i);
+  } finally {
+    engine.logout();
   }
 });

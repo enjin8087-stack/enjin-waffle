@@ -108,6 +108,8 @@ class SingularityEngine(
         const val CLAIM_POOL_KEEPALIVE_SEC = 300L
         const val SNAPSHOT_DEBOUNCE_MS = 30_000L
         const val RENEWAL_COOLDOWN_MS = 60_000L
+        const val SIMULTANEOUS_LIMIT_COOLDOWN_MS = 15_000L
+        const val PACER_NOTICE_THROTTLE_MS = 10_000L
     }
 
     private class LowDelaySocketFactory(
@@ -277,7 +279,8 @@ class SingularityEngine(
     @Volatile internal var minClaimSpacingMs = SingularityConfig.MIN_CLAIM_SPACING_MS
     private val deviceDispersionMs = (Math.abs((android.os.Build.MODEL ?: "Android").hashCode()) % 11).toLong()
     private val minutePaceUntilMs = AtomicLong(0L)
-    private val simultaneousCooldownUntilMs = AtomicLong(0L)
+    internal val lastPacerNoticeMs = AtomicLong(0L)
+    internal val simultaneousCooldownUntilMs = AtomicLong(0L)
     internal val rateLimitCooldownUntilMs = AtomicLong(0L)
     internal val serverBackoffUntilMs = AtomicLong(0L)
     internal val lastClaimDispatchMs = AtomicLong(0L)
@@ -340,6 +343,7 @@ class SingularityEngine(
                 if (paceUntil > 0L) {
                     if (now >= paceUntil) {
                         minutePaceUntilMs.set(0L)
+                        lastPacerNoticeMs.set(0L)
                     }
                     shouldNotify = true
                 }
@@ -692,6 +696,7 @@ class SingularityEngine(
         isPaused.set(false)
         engineEpoch.incrementAndGet()
         consecutiveErrors.set(0)
+        lastPacerNoticeMs.set(0L)
         if (sessionWinsCount.get() >= SingularityConfig.MAX_SESSION_WINS) {
             sessionWinsCount.set(0)
         }
@@ -814,6 +819,7 @@ class SingularityEngine(
         wsBAuthClosePending.set(false)
         consecutiveErrors.set(0)
         minutePaceUntilMs.set(0L)
+        lastPacerNoticeMs.set(0L)
         simultaneousCooldownUntilMs.set(0L)
         rateLimitCooldownUntilMs.set(0L)
         serverBackoffUntilMs.set(0L)
@@ -1508,11 +1514,28 @@ class SingularityEngine(
                 recentOrders.remove(evt.id)
                 pivotToNextOrder(evt.id)
             }
-            WsEvent.OrderSettled -> {
+            is WsEvent.OrderSettled -> {
+                simultaneousCooldownUntilMs.set(0L)
                 synchronized(activeProcessingDeadlines) {
                     pruneExpiredProcessingSlotsLocked(System.currentTimeMillis())
                     if (activeProcessingDeadlines.isNotEmpty()) {
-                        activeProcessingDeadlines.removeFirst()
+                        val targetId = evt.id
+                        if (!targetId.isNullOrEmpty()) {
+                            val it = activeProcessingDeadlines.iterator()
+                            var matched = false
+                            while (it.hasNext()) {
+                                if (it.next().first == targetId) {
+                                    it.remove()
+                                    matched = true
+                                    break
+                                }
+                            }
+                            if (!matched) {
+                                activeProcessingDeadlines.removeFirst()
+                            }
+                        } else {
+                            activeProcessingDeadlines.removeFirst()
+                        }
                     }
                     activeProcessingCount.set(activeProcessingDeadlines.size)
                 }
@@ -1577,7 +1600,14 @@ class SingularityEngine(
 
         if (isPaused.get() || !isAmountInFilter(fiatAmount)) return
         if (pruneExpiredProcessingSlots(now) >= SingularityConfig.MAX_PROCESSING_CAP) return
-        if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return
+        if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) {
+            val lastNotice = lastPacerNoticeMs.get()
+            if (now - lastNotice >= PACER_NOTICE_THROTTLE_MS && lastPacerNoticeMs.compareAndSet(lastNotice, now)) {
+                val remSec = ((minutePaceUntilMs.get() - now + 999L) / 1000L).coerceAtLeast(1L)
+                listener?.onEngineNotice(SliderHealth.INFO, "60s Pacer active (${remSec}s left) — skipped order.")
+            }
+            return
+        }
         if (now < simultaneousCooldownUntilMs.get() || now < rateLimitCooldownUntilMs.get() || now < serverBackoffUntilMs.get()) return
 
         val ep = engineEpoch.get()
@@ -1626,6 +1656,7 @@ class SingularityEngine(
         val now = System.currentTimeMillis()
         if (pruneExpiredProcessingSlots(now) >= SingularityConfig.MAX_PROCESSING_CAP) return
         if (minutePaceCooldownEnabled && now < minutePaceUntilMs.get()) return
+        if (now < simultaneousCooldownUntilMs.get() || now < rateLimitCooldownUntilMs.get() || now < serverBackoffUntilMs.get()) return
 
         val snapshotList = synchronized(recentOrders) { recentOrders.values.toList().reversed() }
         val ep = engineEpoch.get()
@@ -1654,6 +1685,7 @@ class SingularityEngine(
         if (isPaused.get() || inFlight.isNotEmpty()) return
         val snapshotList = synchronized(recentOrders) { recentOrders.values.toList() }
         val now = System.currentTimeMillis()
+        if (now < simultaneousCooldownUntilMs.get() || now < rateLimitCooldownUntilMs.get() || now < serverBackoffUntilMs.get()) return
         val ep = engineEpoch.get()
 
         for (ord in snapshotList) {
@@ -1718,6 +1750,13 @@ class SingularityEngine(
         }
     }
 
+    internal fun isReadOrCallTimeout(e: IOException): Boolean {
+        if (e !is java.io.InterruptedIOException) return false
+        val msg = e.message.orEmpty().lowercase()
+        if (msg.contains("connect")) return false
+        return e is java.net.SocketTimeoutException || msg.contains("timeout") || msg.contains("timed out")
+    }
+
     internal fun dispatchClaim(orderId: String, fiatAmount: Double, capturedEpoch: Int): Boolean {
         val tok = token ?: return false
         if (isPaused.get() || capturedEpoch != engineEpoch.get()) return false
@@ -1779,14 +1818,24 @@ class SingularityEngine(
             override fun onFailure(call: Call, e: IOException) {
                 val wasQuarantined = quarantinedInFlight.remove(orderId) != null
                 inFlight.remove(orderId)
-                failedIds[orderId] = System.currentTimeMillis() + 5000L
-                try {
-                    claimPool.evictAll()
-                    dnsCache.invalidate(java.net.URI(targetOrigin).host)
-                } catch (_: Exception) {}
-                warmHttp2ConnectionAsync(force = true)
+                val isTimeout = isReadOrCallTimeout(e)
+                failedIds[orderId] = System.currentTimeMillis() + if (isTimeout) 60_000L else 5000L
+                if (!isTimeout) {
+                    try {
+                        claimPool.evictAll()
+                        dnsCache.invalidate(java.net.URI(targetOrigin).host)
+                    } catch (_: Exception) {}
+                    warmHttp2ConnectionAsync(force = true)
+                } else if (claimPool.connectionCount() == 0) {
+                    warmHttp2ConnectionAsync(force = true)
+                }
                 if (!wasQuarantined && !isPaused.get()) {
-                    listener?.onEngineNotice(SliderHealth.INFO, "Connection hiccup — refreshed route and continuing.")
+                    val notice = if (isTimeout) {
+                        "Claim timed out — skipped order and continuing."
+                    } else {
+                        "Connection hiccup — refreshed route and continuing."
+                    }
+                    listener?.onEngineNotice(SliderHealth.INFO, notice)
                 }
             }
 
@@ -1794,24 +1843,33 @@ class SingularityEngine(
                 var status = 0
                 var respText = ""
                 var readFailed = false
+                var readTimedOut = false
                 var wasQuarantined = false
                 try {
                     response.use { res ->
                         status = res.code
                         respText = res.body?.string().orEmpty()
                     }
-                } catch (_: IOException) {
+                } catch (e: IOException) {
                     readFailed = true
+                    readTimedOut = isReadOrCallTimeout(e)
                 } finally {
                     wasQuarantined = quarantinedInFlight.remove(orderId) != null
                     inFlight.remove(orderId)
                 }
 
                 if (readFailed) {
-                    failedIds[orderId] = System.currentTimeMillis() + 5000L
-                    warmHttp2ConnectionAsync(force = true)
+                    failedIds[orderId] = System.currentTimeMillis() + if (readTimedOut) 60_000L else 5000L
+                    if (!readTimedOut || claimPool.connectionCount() == 0) {
+                        warmHttp2ConnectionAsync(force = true)
+                    }
                     if (!wasQuarantined && !isPaused.get()) {
-                        listener?.onEngineNotice(SliderHealth.INFO, "Connection hiccup — refreshed route and continuing.")
+                        val notice = if (readTimedOut) {
+                            "Claim timed out — skipped order and continuing."
+                        } else {
+                            "Connection hiccup — refreshed route and continuing."
+                        }
+                        listener?.onEngineNotice(SliderHealth.INFO, notice)
                     }
                     return
                 }
@@ -1873,8 +1931,17 @@ class SingularityEngine(
 
         val bodyJson = try { JSONObject(respText) } catch (_: Exception) { null }
         val lower = respText.lowercase()
-        val errCode = (bodyJson?.optString("error") ?: bodyJson?.optString("code") ?: "").trim().uppercase()
-        val rawMsg = (bodyJson?.optString("message") ?: "").trim()
+        val rawErr = when {
+            bodyJson != null && !bodyJson.isNull("error") -> bodyJson.optString("error", "")
+            bodyJson != null && !bodyJson.isNull("code") -> bodyJson.optString("code", "")
+            else -> ""
+        }
+        val errCode = rawErr.trim().uppercase()
+        val rawMsg = if (bodyJson != null && !bodyJson.isNull("message")) {
+            bodyJson.optString("message", "").trim()
+        } else {
+            ""
+        }
         val isKnownNonAuthStatus = status == 409 || status == 423 || status == 424 || status == 429 || status >= 500
         val isAuthErr = status == 401 ||
             status == 403 ||
@@ -1884,7 +1951,17 @@ class SingularityEngine(
                 lower.contains("jwt")
             ))
         val isDebounce = status == 429 && (errCode == "ERROR_DEBOUNCE" || lower.contains("processed"))
-        val isTakenOrClosed = !isAuthErr && (
+        val isMaxSimultaneous = !isAuthErr && (
+            errCode == "ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED" ||
+                (status == 424 && errCode != "ERROR_COMMON" && errCode != "ERROR_PAYOUT_ALREADY_PROCESSED" &&
+                    (lower.contains("max_simultaneous") || lower.contains("simultaneous")))
+        )
+        val isOrderLocked = !isAuthErr && (
+            (status == 424 && errCode == "ERROR_COMMON") ||
+                lower.contains("can't load search request with lock")
+        )
+        val isAlreadyProcessed = !isAuthErr && !isDebounce && errCode == "ERROR_PAYOUT_ALREADY_PROCESSED"
+        val isTakenOrClosed = !isAuthErr && !isMaxSimultaneous && !isOrderLocked && !isAlreadyProcessed && (
             status == 409 ||
             errCode == "ERROR_PAYOUT_ALREADY_ACCEPTED" ||
             errCode == "ERROR_PAYOUT_NOT_AVAILABLE" ||
@@ -1900,7 +1977,7 @@ class SingularityEngine(
                 lower.contains("closed")
             ))
         )
-        val isLimitOrBalance = !isAuthErr && !isTakenOrClosed && (
+        val isLimitOrBalance = !isAuthErr && !isTakenOrClosed && !isMaxSimultaneous && !isOrderLocked && !isAlreadyProcessed && status != 424 && (
             status == 423 ||
             lower.contains("first_n_amount") ||
             lower.contains("limit") ||
@@ -1959,12 +2036,37 @@ class SingularityEngine(
             val tag = errCode.takeIf { it.isNotEmpty() }?.let { " [$it]" } ?: ""
             listener?.onEngineNotice(SliderHealth.INFO, "Payout outside account limit$amtLabel$tag — skipped.")
             pivotToNextOrder(orderId)
-        } else if (status == 424 || errCode == "ERROR_PAYOUT_ALREADY_PROCESSED" || lower.contains("simultaneous")) {
+        } else if (isMaxSimultaneous) {
             consecutiveErrors.set(0)
             reprobeTimers.remove(orderId)?.cancel(false)
             debounceAttempts.remove(orderId)
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
-            listener?.onEngineNotice(SliderHealth.INFO, "Active payout slot busy — continuing.")
+            simultaneousCooldownUntilMs.set(System.currentTimeMillis() + SIMULTANEOUS_LIMIT_COOLDOWN_MS)
+            listener?.onEngineNotice(SliderHealth.INFO, "Max simultaneous payouts reached — finish active payout first.")
+        } else if (isOrderLocked) {
+            consecutiveErrors.set(0)
+            reprobeTimers.remove(orderId)?.cancel(false)
+            debounceAttempts.remove(orderId)
+            failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "Order locked (DB contention) — skipping.")
+            pivotToNextOrder(orderId)
+        } else if (isAlreadyProcessed) {
+            consecutiveErrors.set(0)
+            reprobeTimers.remove(orderId)?.cancel(false)
+            debounceAttempts.remove(orderId)
+            failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            listener?.onEngineNotice(SliderHealth.INFO, "Payout already processed — moving to next.")
+            pivotToNextOrder(orderId)
+        } else if (status == 424) {
+            consecutiveErrors.set(0)
+            reprobeTimers.remove(orderId)?.cancel(false)
+            debounceAttempts.remove(orderId)
+            failedIds[orderId] = System.currentTimeMillis() + 30_000L
+            val shortDetail = (errCode.takeIf { it.isNotEmpty() } ?: rawMsg)
+                .replace(Regex("[\\r\\n]+"), " ")
+                .take(40)
+            val reasonTag = if (shortDetail.isNotEmpty()) "424: $shortDetail" else "424"
+            listener?.onEngineNotice(SliderHealth.INFO, "Payout not accepted ($reasonTag) — moving to next.")
             pivotToNextOrder(orderId)
         } else if (isAuthErr) {
             val errCount = consecutiveErrors.incrementAndGet()

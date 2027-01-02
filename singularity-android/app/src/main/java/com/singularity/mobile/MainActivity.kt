@@ -47,6 +47,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
     private lateinit var tvStatusLabel: TextView
 
     private lateinit var loginCard: LinearLayout
+    private lateinit var tvLoginSubtitle: TextView
     private lateinit var etUsername: EditText
     private lateinit var etPassword: EditText
     private lateinit var tvTogglePassword: TextView
@@ -152,6 +153,9 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         tvStatusLabel = findViewById(R.id.tvStatusLabel)
 
         loginCard = findViewById(R.id.loginCard)
+        tvLoginSubtitle = findViewById(R.id.tvLoginSubtitle)
+        val verName = getAppVersionName()
+        tvLoginSubtitle.text = if (verName.isNotEmpty()) "Local device execution • v$verName" else "Local device execution"
         etUsername = findViewById(R.id.etUsername)
         etPassword = findViewById(R.id.etPassword)
         tvTogglePassword = findViewById(R.id.tvTogglePassword)
@@ -197,6 +201,15 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
         } catch (_: Exception) {
             1L
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getAppVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName.orEmpty().trim()
+        } catch (_: Exception) {
+            ""
         }
     }
 
@@ -425,7 +438,7 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         }
         tvNoticeBanner.visibility = View.VISIBLE
         tvNoticeBanner.removeCallbacks(hideNoticeBannerRunnable)
-        tvNoticeBanner.postDelayed(hideNoticeBannerRunnable, if (isSuccess) 6000L else 4000L)
+        tvNoticeBanner.postDelayed(hideNoticeBannerRunnable, if (isSuccess) 6000L else 8000L)
     }
 
     private fun renderSnapshot(snapshot: SingularityStatusSnapshot) {

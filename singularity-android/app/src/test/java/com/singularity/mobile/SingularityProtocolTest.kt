@@ -35,6 +35,19 @@ class SingularityProtocolTest {
         assertEquals(40000L to 0L, SingularityProtocol.normalizeFilterBounds("40k", ""))
         assertEquals(40000L to 0L, SingularityProtocol.normalizeFilterBounds("40000", "max"))
         assertEquals(40000L to 100000L, SingularityProtocol.normalizeFilterBounds("40000", null, 10000L, 100000L))
+        assertEquals(40000L to 0L, SingularityProtocol.normalizeFilterBounds("40000", null, 10000L, 0L))
+
+        // Trailing '+', scientific notation, decimals, commas/currency, and negatives must never silently invert
+        assertEquals(40000L to 100000L, SingularityProtocol.normalizeFilterBounds("40k+", "100k"))
+        assertEquals(40000L to 0L, SingularityProtocol.normalizeFilterBounds("40k+", ""))
+        assertEquals(40000L to 100000L, SingularityProtocol.normalizeFilterBounds("40000", "50k+", 10000L, 100000L))
+        assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("10000", "1e5"))
+        assertEquals(15000L to 115000L, SingularityProtocol.normalizeFilterBounds("1.5e4", "1.15e5"))
+        assertEquals(10000L to 40500L, SingularityProtocol.normalizeFilterBounds("₹10,000.90", "40.5k"))
+        assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("10000", "-500", 10000L, 100000L))
+        assertEquals(20000L to 100000L, SingularityProtocol.normalizeFilterBounds("-500", "100000", 20000L, 100000L))
+        assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("1.2.3", "10 20", 10000L, 100000L))
+        assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("1e999", "1e999", 10000L, 100000L))
     }
 
     @Test
@@ -68,8 +81,12 @@ class SingularityProtocolTest {
         )
         assertEquals(WsEvent.OrderTaken("ord-12345678"), taken)
         assertEquals(
-            WsEvent.OrderSettled,
+            WsEvent.OrderSettled(null),
             SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_CONFIRMED","data":{}}""")
+        )
+        assertEquals(
+            WsEvent.OrderSettled("ord-conf-42"),
+            SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT_CONFIRMED","data":{"payoutId":"ord-conf-42"}}""")
         )
 
         // Live escaped JSON string inside `data`
@@ -103,9 +120,9 @@ class SingularityProtocolTest {
             SingularityProtocol.parseWebSocketMessage("""{"type":"NEW","data":{"id":"ord-new-999","amount":12000}}""")
         )
 
-        // Settled status inside PAYOUT frame
+        // Settled status inside PAYOUT frame preserves orderId
         assertEquals(
-            WsEvent.OrderSettled,
+            WsEvent.OrderSettled("ord-done-1"),
             SingularityProtocol.parseWebSocketMessage("""{"type":"PAYOUT","data":"{\"status\":\"COMPLETED\",\"payoutId\":\"ord-done-1\"}"}""")
         )
     }

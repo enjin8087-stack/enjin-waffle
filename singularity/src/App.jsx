@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { engineClient } from './services/engineClient';
 import { audio } from './utils/audio';
 
@@ -49,6 +49,9 @@ export default function App() {
   const [bannerNotice, setBannerNotice] = useState('');
   const [bannerTone, setBannerTone] = useState('info'); // 'info' | 'success'
   const [noticeModal, setNoticeModal] = useState(null); // { title, message } | null
+  const filterHydratedRef = useRef(false);
+  const lastServerFilterRef = useRef(null);
+  const editingFilterRef = useRef(false);
 
   useEffect(() => {
     let bannerTimer = null;
@@ -56,19 +59,33 @@ export default function App() {
       (event) => {
         if (event.status) {
           setStatus(event.status);
-          const sMin = Number(event.status.minAmount ?? 10000);
-          const sMax = Number(event.status.maxAmount ?? 100000);
-          if (sMin !== 10000 || sMax !== 100000) {
-            setFilterMode('custom');
-            setMinInput(String(sMin));
-            setMaxInput(String(sMax));
-          }
           if (!event.status.authenticated) {
+            filterHydratedRef.current = false;
+            lastServerFilterRef.current = null;
+            editingFilterRef.current = false;
             setSliderPercent(22);
             setSliderState('idle');
             setSliderLabel('Ready');
             setBannerNotice('');
             setBannerTone('info');
+          } else {
+            const sMin = Number(event.status.minAmount ?? 10000);
+            const sMax = Number(event.status.maxAmount ?? 100000);
+            const filterSig = `${sMin}:${sMax}`;
+            const serverChanged = lastServerFilterRef.current !== filterSig;
+            if ((!filterHydratedRef.current || serverChanged) && !editingFilterRef.current) {
+              filterHydratedRef.current = true;
+              lastServerFilterRef.current = filterSig;
+              if (sMin !== 10000 || sMax !== 100000) {
+                setFilterMode('custom');
+                setMinInput(String(sMin));
+                setMaxInput(String(sMax));
+              } else {
+                setFilterMode('standard');
+                setMinInput('10000');
+                setMaxInput('100000');
+              }
+            }
           }
         }
         if (event.type === 'CLAIM_SUCCESS') {
@@ -94,12 +111,12 @@ export default function App() {
             setBannerTone('info');
             setBannerNotice(event.message || 'Payout not accepted — continuing.');
             if (bannerTimer) clearTimeout(bannerTimer);
-            bannerTimer = setTimeout(() => setBannerNotice(''), 4000);
+            bannerTimer = setTimeout(() => setBannerNotice(''), 8000);
           } else if (event.health === 'WAIT') {
             setBannerTone('info');
             setBannerNotice(event.message || 'Refreshing connection...');
             if (bannerTimer) clearTimeout(bannerTimer);
-            bannerTimer = setTimeout(() => setBannerNotice(''), 4000);
+            bannerTimer = setTimeout(() => setBannerNotice(''), 8000);
           } else if (event.health === 'FATAL') {
             setSliderPercent(50);
             setSliderState('wait');
@@ -175,6 +192,8 @@ export default function App() {
   };
 
   const handleSelectStandard = async () => {
+    editingFilterRef.current = false;
+    lastServerFilterRef.current = '10000:100000';
     setFilterMode('standard');
     setMinInput('10000');
     setMaxInput('100000');
@@ -185,10 +204,14 @@ export default function App() {
 
   const handleApplyCustom = async (e) => {
     e.preventDefault();
+    editingFilterRef.current = false;
     const res = await engineClient.updateFilter({ minAmount: minInput, maxAmount: maxInput });
     if (res.ok && res.data?.status) {
-      setMinInput(String(res.data.status.minAmount));
-      setMaxInput(String(res.data.status.maxAmount));
+      const sMin = Number(res.data.status.minAmount ?? 10000);
+      const sMax = Number(res.data.status.maxAmount ?? 100000);
+      lastServerFilterRef.current = `${sMin}:${sMax}`;
+      setMinInput(String(sMin));
+      setMaxInput(String(sMax));
     }
     setFilterNotice('Applied');
     setTimeout(() => setFilterNotice(''), 1500);
@@ -412,6 +435,8 @@ export default function App() {
                     type="number"
                     min="0"
                     value={minInput}
+                    onFocus={() => { editingFilterRef.current = true; }}
+                    onBlur={() => { editingFilterRef.current = false; }}
                     onChange={(e) => setMinInput(e.target.value)}
                     placeholder="Min ₹"
                     aria-label="Minimum INR amount"
@@ -421,6 +446,8 @@ export default function App() {
                     type="number"
                     min="0"
                     value={maxInput}
+                    onFocus={() => { editingFilterRef.current = true; }}
+                    onBlur={() => { editingFilterRef.current = false; }}
                     onChange={(e) => setMaxInput(e.target.value)}
                     placeholder="Max ₹ (0 = ∞)"
                     aria-label="Maximum INR amount"

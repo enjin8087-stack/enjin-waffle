@@ -182,10 +182,11 @@
                         android:textStyle="bold" />
 
                     <TextView
+                        android:id="@+id/tvLoginSubtitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
-                        android:text="Local device execution • v1.0.11"
+                        android:text="Local device execution"
                         android:textColor="@color/sg_muted"
                         android:textSize="12sp" />
 
@@ -517,47 +518,51 @@
 
                             <EditText
                                 android:id="@+id/etMinAmount"
-                                android:layout_width="96dp"
+                                android:layout_width="84dp"
                                 android:layout_height="44dp"
                                 android:background="@drawable/bg_input"
                                 android:hint="Min ₹"
                                 android:inputType="number"
-                                android:paddingStart="10dp"
-                                android:paddingEnd="10dp"
+                                android:maxLines="1"
+                                android:singleLine="true"
+                                android:paddingStart="8dp"
+                                android:paddingEnd="8dp"
                                 android:text="10000"
                                 android:textColor="@color/sg_text"
-                                android:textSize="13sp" />
+                                android:textSize="12.5sp" />
 
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:layout_marginStart="8dp"
-                                android:layout_marginEnd="8dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_marginEnd="6dp"
                                 android:text="–"
                                 android:textColor="@color/sg_muted"
                                 android:textSize="15sp" />
 
                             <EditText
                                 android:id="@+id/etMaxAmount"
-                                android:layout_width="96dp"
+                                android:layout_width="116dp"
                                 android:layout_height="44dp"
                                 android:background="@drawable/bg_input"
-                                android:hint="Max ₹"
+                                android:hint="Max ₹ (0 = ∞)"
                                 android:inputType="number"
-                                android:paddingStart="10dp"
-                                android:paddingEnd="10dp"
+                                android:maxLines="1"
+                                android:singleLine="true"
+                                android:paddingStart="8dp"
+                                android:paddingEnd="8dp"
                                 android:text="100000"
                                 android:textColor="@color/sg_text"
-                                android:textSize="13sp" />
+                                android:textSize="12.5sp" />
 
                             <Button
                                 android:id="@+id/btnApplyFilter"
                                 android:layout_width="wrap_content"
                                 android:layout_height="44dp"
-                                android:layout_marginStart="8dp"
+                                android:layout_marginStart="6dp"
                                 android:background="@drawable/bg_btn_primary"
-                                android:paddingStart="14dp"
-                                android:paddingEnd="14dp"
+                                android:paddingStart="12dp"
+                                android:paddingEnd="12dp"
                                 android:text="Apply"
                                 android:textAllCaps="false"
                                 android:textColor="#FFFFFF"

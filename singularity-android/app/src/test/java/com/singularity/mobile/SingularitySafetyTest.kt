@@ -25,7 +25,7 @@ class SingularitySafetyTest {
         assertEquals(150L, SingularityConfig.REPROBE_DELAY_MS)
         assertTrue(SingularityConfig.REPROBE_DELAY_MS > SingularityConfig.MIN_CLAIM_SPACING_MS)
         assertEquals(45, SingularityConfig.MAX_CLAIMS_PER_MINUTE)
-        assertEquals(2000L, SingularityConfig.CLAIM_TIMEOUT_MS)
+        assertEquals(3000L, SingularityConfig.CLAIM_TIMEOUT_MS)
         assertEquals(15_000L, SingularityConfig.WS_PING_INTERVAL_MS)
         assertTrue(SingularityConfig.BROWSER_UA.contains("Android"))
         assertTrue(SingularityConfig.BROWSER_UA.contains("Mobile"))
@@ -93,7 +93,7 @@ class SingularitySafetyTest {
             assertEquals(SliderHealth.INFO, notices.last().first)
             assertTrue(notices.last().second.contains("accepted by another", ignoreCase = true))
 
-            // 424 ERROR_PAYOUT_ALREADY_PROCESSED with message:null -> INFO notice only, never pauses or locks engine
+            // 424 ERROR_PAYOUT_ALREADY_PROCESSED with message:null -> clear notice, no global simultaneous cooldown
             engine.handleClaimHttpResponse(
                 "order-simul001",
                 25000.0,
@@ -105,6 +105,74 @@ class SingularitySafetyTest {
             assertFalse(engine.isPaused.get())
             assertEquals(0, engine.consecutiveErrors.get())
             assertEquals(SliderHealth.INFO, notices.last().first)
+            assertEquals("Payout already processed — moving to next.", notices.last().second)
+            assertEquals(0L, engine.simultaneousCooldownUntilMs.get())
+
+            // 424 ERROR_COMMON ("Can't load search request with lock") -> clear notice, no global simultaneous cooldown
+            engine.handleClaimHttpResponse(
+                "order-lock0001",
+                25000.0,
+                424,
+                """{"status":424,"statusName":"FAILED_DEPENDENCY","error":"ERROR_COMMON","message":"Can't load search request with lock","payload":{}}""",
+                12L,
+                false
+            )
+            assertFalse(engine.isPaused.get())
+            assertEquals(0, engine.consecutiveErrors.get())
+            assertEquals(SliderHealth.INFO, notices.last().first)
+            assertEquals("Order locked (DB contention) — skipping.", notices.last().second)
+            assertEquals(0L, engine.simultaneousCooldownUntilMs.get())
+
+            // Unknown 424 -> safe notice, no global simultaneous cooldown
+            engine.handleClaimHttpResponse(
+                "order-unk42401",
+                25000.0,
+                424,
+                """{"status":424,"error":"ERROR_OTHER_424"}""",
+                12L,
+                false
+            )
+            assertEquals("Payout not accepted (424: ERROR_OTHER_424) — moving to next.", notices.last().second)
+            assertEquals(0L, engine.simultaneousCooldownUntilMs.get())
+
+            // 424 ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED -> clear notice, engages temporary cooldown, does NOT pivot
+            engine.bufferOrderForTest("order-backup424", 25000.0, System.currentTimeMillis())
+            engine.lastClaimDispatchMs.set(System.currentTimeMillis() - 5000L)
+            val beforeMaxSim = System.currentTimeMillis()
+            engine.handleClaimHttpResponse(
+                "order-maxsim01",
+                25000.0,
+                424,
+                """{"status":424,"error":"ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED","message":"Maximum simultaneous payouts limit reached"}""",
+                12L,
+                false
+            )
+            assertFalse(engine.isPaused.get())
+            assertEquals(0, engine.consecutiveErrors.get())
+            assertEquals(SliderHealth.INFO, notices.last().first)
+            assertEquals("Max simultaneous payouts reached — finish active payout first.", notices.last().second)
+            assertTrue(engine.simultaneousCooldownUntilMs.get() >= beforeMaxSim + 14_000L)
+            assertFalse(engine.dispatchClaim("order-backup424", 25000.0, engine.engineEpoch.get()))
+
+            // OrderSettled clears simultaneousCooldownUntilMs
+            engine.handleWsRaw("""{"type":"PAYOUT_CONFIRMED","data":{"payoutId":"order-active01"}}""", null)
+            assertEquals(0L, engine.simultaneousCooldownUntilMs.get())
+
+            // 60s Pacer emits a throttled INFO notice when dropping incoming orders
+            notices.clear()
+            engine.lastPacerNoticeMs.set(0L)
+            engine.updateFilter(paceEnabled = true)
+            engine.handleClaimHttpResponse("order-pacerwin", 25000.0, 200, "{}", 5L, false)
+            engine.handleWsRaw("""{"type":"PAYOUT","data":{"payoutId":"order-pace-drop1","status":"NEW","fiatAmount":25000}}""", null)
+            engine.handleWsRaw("""{"type":"PAYOUT","data":{"payoutId":"order-pace-drop2","status":"NEW","fiatAmount":25000}}""", null)
+            val pacerNotices = notices.filter { it.second.contains("60s Pacer active") }
+            assertEquals(1, pacerNotices.size)
+            engine.logout()
+            engine.token = "header.payload.signaturevalue"
+            engine.isPaused.set(false)
+            engine.maxClaimsPerMinute = 5
+            engine.minClaimSpacingMs = 0L
+            engine.updateFilter(paceEnabled = false)
 
             // Non-debounce 429 & 503 & 423 & unrecognized 400 -> INFO notice only, no fatal error or stop
             engine.handleClaimHttpResponse("order-11111111", 25000.0, 429, """{"error":"TOO_MANY_REQUESTS"}""", 12L, false)
@@ -276,13 +344,27 @@ class SingularitySafetyTest {
             assertEquals(3, engine.activeProcessingDeadlines.size)
             assertFalse(engine.dispatchClaim("order-ttl-004", 20000.0, engine.engineEpoch.get()))
 
-            // OrderSettled removes the oldest slot
-            engine.handleWsRaw("""{"type":"PAYOUT_CONFIRMED","data":{}}""", null)
+            // OrderSettled with matching orderId removes THAT specific slot (not oldest)
+            engine.handleWsRaw("""{"type":"PAYOUT_CONFIRMED","data":{"payoutId":"order-ttl-002"}}""", null)
             assertEquals(2, engine.getStatusSnapshot().activeProcessingCount)
-            assertEquals("order-ttl-002", engine.activeProcessingDeadlines.first().first)
+            assertEquals(
+                listOf("order-ttl-001", "order-ttl-003"),
+                engine.activeProcessingDeadlines.map { it.first }
+            )
+
+            // OrderSettled with unmatched orderId falls back to removing oldest slot
+            engine.handleWsRaw("""{"type":"PAYOUT_CONFIRMED","data":{"payoutId":"order-unknown-99"}}""", null)
+            assertEquals(1, engine.getStatusSnapshot().activeProcessingCount)
+            assertEquals("order-ttl-003", engine.activeProcessingDeadlines.first().first)
+
+            // OrderSettled with no orderId also falls back to removing oldest slot
+            engine.handleWsRaw("""{"type":"PAYOUT_CONFIRMED","data":{}}""", null)
+            assertEquals(0, engine.getStatusSnapshot().activeProcessingCount)
 
             // Refill to 3/3 and verify 30-minute TTL expiry prevents permanent lock
             engine.handleClaimHttpResponse("order-ttl-004", 20000.0, 200, "{}", 5L, false)
+            engine.handleClaimHttpResponse("order-ttl-004b", 20000.0, 200, "{}", 5L, false)
+            engine.handleClaimHttpResponse("order-ttl-004c", 20000.0, 200, "{}", 5L, false)
             assertEquals(3, engine.getStatusSnapshot().activeProcessingCount)
             val futurePastTtl = System.currentTimeMillis() + SingularityEngine.PROCESSING_SLOT_TTL_MS + 10_000L
             assertEquals(0, engine.pruneExpiredProcessingSlots(futurePastTtl))
@@ -1094,6 +1176,103 @@ class SingularitySafetyTest {
             allowLoginReply.countDown()
             running.set(false)
             engine.shutdown()
+            try { server.close() } catch (_: Exception) {}
+            acceptThread.interrupt()
+        }
+    }
+
+    @Test
+    fun readTimeoutPreservesHealthyPoolAndSets60sFailedIdCooldown() {
+        val engine = SingularityEngine(renderUrl = "")
+        try {
+            assertTrue(engine.isReadOrCallTimeout(java.net.SocketTimeoutException("Read timed out")))
+            assertTrue(engine.isReadOrCallTimeout(java.io.InterruptedIOException("timeout")))
+            assertFalse(engine.isReadOrCallTimeout(java.net.SocketTimeoutException("failed to connect to host")))
+            assertFalse(engine.isReadOrCallTimeout(java.net.SocketTimeoutException("connect timed out")))
+            assertFalse(engine.isReadOrCallTimeout(java.io.IOException("stream reset")))
+        } finally {
+            engine.shutdown()
+        }
+
+        // End-to-end check: slow origin (>3s) keeps connection pooled instead of evicting and marks order for 60s
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val reqLine = reader.readLine() ?: return@use
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                            }
+                            if (reqLine.startsWith("HEAD ")) {
+                                val out = s.getOutputStream()
+                                out.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".toByteArray())
+                                out.flush()
+                                // Keep socket alive for follow-up slow claim request
+                                val req2 = reader.readLine() ?: return@use
+                                while (true) {
+                                    val h = reader.readLine() ?: break
+                                    if (h.isEmpty()) break
+                                }
+                                if (req2.contains("/accept")) {
+                                    Thread.sleep(4200L)
+                                }
+                            } else {
+                                Thread.sleep(4200L)
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val liveEngine = SingularityEngine(targetOrigin = "http://127.0.0.1:${server.localPort}", renderUrl = "")
+        val notices = CopyOnWriteArrayList<String>()
+        liveEngine.listener = object : SingularityEngine.Listener {
+            override fun onSnapshot(snapshot: SingularityStatusSnapshot) {}
+            override fun onOrderArrived(orderId: String, fiatAmount: Double) {}
+            override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {}
+            override fun onAuthExpired(message: String) {}
+            override fun onEngineNotice(health: SliderHealth, message: String) {
+                notices.add(message)
+            }
+        }
+        try {
+            liveEngine.token = makeFakeJwt("timeout_user", 3600L)
+            liveEngine.isPaused.set(false)
+            liveEngine.warmHttp2ConnectionAsync(force = true)
+            val warmDeadline = System.currentTimeMillis() + 2000L
+            while (liveEngine.claimPool.connectionCount() == 0 && System.currentTimeMillis() < warmDeadline) {
+                Thread.sleep(15)
+            }
+            assertTrue(liveEngine.claimPool.connectionCount() >= 1)
+            // OkHttp bypasses Dns.lookup() for IP literals, so seed cache entry for host "127.0.0.1"
+            // to prove read timeout does NOT call dnsCache.invalidate(targetHost).
+            liveEngine.dnsCache.lookup("127.0.0.1")
+            val cachedBeforeTimeout = liveEngine.dnsCache.cachedCount()
+            assertEquals(1, cachedBeforeTimeout)
+            val beforeDispatch = System.currentTimeMillis()
+            assertTrue(liveEngine.dispatchClaim("order-timeout01", 25000.0, liveEngine.engineEpoch.get()))
+
+            val waitDeadline = System.currentTimeMillis() + 5500L
+            while (!liveEngine.failedIds.containsKey("order-timeout01") && System.currentTimeMillis() < waitDeadline) {
+                Thread.sleep(50)
+            }
+            assertTrue("Expected timeout failure entry", liveEngine.failedIds.containsKey("order-timeout01"))
+            val failExp = liveEngine.failedIds["order-timeout01"] ?: 0L
+            assertTrue("Expected ~60s failedIds cooldown on timeout, got ${failExp - beforeDispatch}ms", failExp >= beforeDispatch + 55_000L)
+            assertTrue(notices.any { it.contains("timed out", ignoreCase = true) })
+            assertEquals("Expected timeout not to evict DNS cache", cachedBeforeTimeout, liveEngine.dnsCache.cachedCount())
+        } finally {
+            running.set(false)
+            liveEngine.shutdown()
             try { server.close() } catch (_: Exception) {}
             acceptThread.interrupt()
         }

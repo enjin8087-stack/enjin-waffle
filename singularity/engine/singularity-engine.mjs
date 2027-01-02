@@ -322,30 +322,49 @@ export function extractTokenExpiryMs(token) {
 }
 
 export function normalizeFilterBounds(rawMin, rawMax, fallbackMin = 10000, fallbackMax = 100000) {
+  const filterNumRegex = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)\s*(k|lac|lakh|l|m)?\s*(\+)?$/i;
   const parseNum = (val, treatBlankAsZero = false) => {
     if (val === undefined || val === null) return NaN;
-    if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val) || val < 0) return NaN;
+      return Math.trunc(val + 1e-9);
+    }
     const trimmed = String(val).trim().toLowerCase();
     if (!trimmed) return treatBlankAsZero ? 0 : NaN;
     if (trimmed === 'max' || trimmed === 'unlimited' || trimmed === 'inf' || trimmed === '∞' || trimmed === 'none') {
       return treatBlankAsZero ? 0 : NaN;
     }
+    const normalized = trimmed
+      .replace(/^(?:₹|rs\.?|inr)\s*/i, '')
+      .replace(/[,_]/g, '')
+      .trim();
+    if (!normalized) return treatBlankAsZero ? 0 : NaN;
+    const match = filterNumRegex.exec(normalized);
+    if (!match) return NaN;
+    const hasTrailingPlus = Boolean(match[3]);
+    if (hasTrailingPlus && treatBlankAsZero) return NaN;
+    const base = Number(match[1]);
+    if (!Number.isFinite(base) || base < 0) return NaN;
     let multiplier = 1;
-    if (trimmed.endsWith('k')) multiplier = 1000;
-    else if (trimmed.endsWith('lac') || trimmed.endsWith('lakh') || trimmed.endsWith('l')) multiplier = 100000;
-    else if (trimmed.endsWith('m')) multiplier = 1000000;
-    const cleaned = trimmed.replace(/[^\d.-]/g, '').trim();
-    if (!cleaned) return treatBlankAsZero ? 0 : NaN;
-    const n = Number(cleaned);
-    return Number.isFinite(n) ? Math.trunc(n * multiplier) : NaN;
+    const unit = (match[2] || '').toLowerCase();
+    if (unit === 'k') multiplier = 1000;
+    else if (unit === 'lac' || unit === 'lakh' || unit === 'l') multiplier = 100000;
+    else if (unit === 'm') multiplier = 1000000;
+    const scaled = base * multiplier;
+    if (!Number.isFinite(scaled) || scaled > 1e15) return NaN;
+    return Math.trunc(scaled + 1e-9);
   };
 
   const pMin = parseNum(rawMin, false);
   const pMax = parseNum(rawMax, true);
-  let min = Number.isFinite(pMin) ? Math.max(0, pMin) : Math.max(0, Number(fallbackMin) || 0);
+  const parsedFallbackMin = Number(fallbackMin);
+  const safeFallbackMin = Number.isFinite(parsedFallbackMin) ? Math.max(0, parsedFallbackMin) : 0;
+  const parsedFallbackMax = Number(fallbackMax);
+  const safeFallbackMax = Number.isFinite(parsedFallbackMax) ? Math.max(0, parsedFallbackMax) : 100000;
+  let min = Number.isFinite(pMin) ? Math.max(0, pMin) : safeFallbackMin;
   let max = Number.isFinite(pMax)
     ? (pMax <= 0 ? 0 : pMax)
-    : Math.max(0, Number(fallbackMax) || 100000);
+    : safeFallbackMax;
 
   if (max > 0 && min > max) {
     [min, max] = [max, min];
@@ -483,6 +502,10 @@ export class SingularityEngine {
     this.maxClaimsPerMinute = Math.max(1, Number(options.maxClaimsPerMinute ?? EFFECTIVE_CONFIG.maxClaimsPerMinute));
     this.rateLimitCooldownMs = Math.max(5000, Number(options.rateLimitCooldownMs ?? EFFECTIVE_CONFIG.rateLimitCooldownMs ?? 30000));
     this.serverBackoffMs = Math.max(5000, Number(options.serverBackoffMs ?? EFFECTIVE_CONFIG.serverBackoffMs ?? 20000));
+    this.simultaneousCooldownMs = Math.max(1000, Number(options.simultaneousCooldownMs ?? EFFECTIVE_CONFIG.simultaneousCooldownMs ?? 15000));
+    this.claimTimeoutMs = Math.max(1000, Number(options.claimTimeoutMs ?? EFFECTIVE_CONFIG.claimTimeoutMs ?? 3000));
+    this.pacerNoticeThrottleMs = Math.max(1000, Number(options.pacerNoticeThrottleMs ?? 10000));
+    this.lastPacerNoticeAt = 0;
     this.deviceDispersionMs = hashSeed(`${os.hostname()}-${process.pid}`) % 15;
     this.userAgent = options.userAgent || BROWSER_UA;
     this.dnsResolver = options.dnsResolver || new CachedDnsResolver({ ttlMs: EFFECTIVE_CONFIG.dnsCacheTtlMs });
@@ -495,6 +518,7 @@ export class SingularityEngine {
     this.consecutiveErrors = 0;
     this.maxConsecutiveErrors = 4;
     this.minutePaceUntil = 0;
+    this.lastPacerNoticeAt = 0;
     this.simultaneousCooldownUntil = 0;
     this.rateLimitCooldownUntil = 0;
     this.serverBackoffUntil = 0;
@@ -1016,6 +1040,7 @@ export class SingularityEngine {
     this.activeProcessingDeadlines = [];
     this.consecutiveErrors = 0;
     this.minutePaceUntil = 0;
+    this.lastPacerNoticeAt = 0;
     this.simultaneousCooldownUntil = 0;
     this.lastSnapshotFetchAt = 0;
     this.lastRenewalAttemptAt = 0;
@@ -1163,6 +1188,7 @@ export class SingularityEngine {
     this.isPaused = false;
     this.engineEpoch += 1;
     this.consecutiveErrors = 0;
+    this.lastPacerNoticeAt = 0;
     if (this.maxSessionWins > 0 && this.sessionWinsCount >= this.maxSessionWins) {
       this.sessionWinsCount = 0;
       this.saveSessionToDisk();
@@ -1690,8 +1716,11 @@ export class SingularityEngine {
           );
 
         if (isSettlementEvent) {
+          const hadSimultaneousCooldown = this.simultaneousCooldownUntil > 0;
+          this.simultaneousCooldownUntil = 0;
           this.pruneExpiredProcessingSlots();
-          if (this.activeProcessingDeadlines.length > 0) {
+          const hadSlots = this.activeProcessingDeadlines.length > 0;
+          if (hadSlots) {
             const settledId = d?.payoutId || p?.id || p?.payoutId || d?.id || null;
             const matchIdx = settledId
               ? this.activeProcessingDeadlines.findIndex((slot) => slot.orderId === settledId)
@@ -1701,6 +1730,8 @@ export class SingularityEngine {
             } else {
               this.activeProcessingDeadlines.shift();
             }
+          }
+          if (hadSimultaneousCooldown || hadSlots) {
             this.broadcastSnapshot();
           }
           return;
@@ -1744,8 +1775,21 @@ export class SingularityEngine {
     }
 
     if (this.isPaused || !this.isAmountInFilter(fiatAmount)) return false;
+    const nowMs = Date.now();
     if (this.activeProcessingCount >= this.maxProcessingCap) return false;
-    if (this.minutePaceCooldownEnabled && Date.now() < this.minutePaceUntil) return false;
+    if (this.minutePaceCooldownEnabled && nowMs < this.minutePaceUntil) {
+      if (nowMs - this.lastPacerNoticeAt >= this.pacerNoticeThrottleMs) {
+        this.lastPacerNoticeAt = nowMs;
+        const remSec = Math.max(1, Math.ceil((this.minutePaceUntil - nowMs) / 1000));
+        this.broadcastSse({
+          type: 'ENGINE_NOTICE',
+          health: 'INFO',
+          message: `60s Pacer active (${remSec}s left) — skipped order.`
+        });
+      }
+      return false;
+    }
+    if (nowMs < this.simultaneousCooldownUntil || nowMs < this.rateLimitCooldownUntil || nowMs < this.serverBackoffUntil) return false;
 
     const currentEpoch = this.engineEpoch;
     const delay = this.generateReflexDelay();
@@ -1839,10 +1883,11 @@ export class SingularityEngine {
   evaluateBufferedOrders() {
     if (this.isPaused || !this.token || this.recentOrders.size === 0) return;
     if (this.activeProcessingCount >= this.maxProcessingCap) return;
-    if (this.minutePaceCooldownEnabled && Date.now() < this.minutePaceUntil) return;
+    const now = Date.now();
+    if (this.minutePaceCooldownEnabled && now < this.minutePaceUntil) return;
+    if (now < this.simultaneousCooldownUntil || now < this.rateLimitCooldownUntil || now < this.serverBackoffUntil) return;
 
     const currentEpoch = this.engineEpoch;
-    const now = Date.now();
     for (const [id, ord] of Array.from(this.recentOrders.entries()).reverse()) {
       if (now - (ord.timestamp || 0) > 12000) {
         this.recentOrders.delete(id);
@@ -1857,10 +1902,11 @@ export class SingularityEngine {
     }
   }
 
-  pivotToNextOrder(contestedId) {
+  pivotToNextOrder(contestedId, { bypassSpacing = true } = {}) {
     if (this.isPaused || this.inFlight.size > 0) return;
     const currentEpoch = this.engineEpoch;
     const now = Date.now();
+    if (now < this.simultaneousCooldownUntil || now < this.rateLimitCooldownUntil || now < this.serverBackoffUntil) return;
     for (const [id, ord] of this.recentOrders.entries()) {
       if (now - ord.timestamp > 12000) {
         this.recentOrders.delete(id);
@@ -1874,7 +1920,7 @@ export class SingularityEngine {
           this.reprobeTimers.delete(contestedId);
           this.debounceAttempts.delete(contestedId);
         }
-        this.dispatchClaimSingleBuffer(id, ord.fiatAmount, currentEpoch, { bypassSpacing: true });
+        this.dispatchClaimSingleBuffer(id, ord.fiatAmount, currentEpoch, { bypassSpacing });
         break;
       }
     }
@@ -1884,6 +1930,7 @@ export class SingularityEngine {
     const nowMs = Date.now();
     if (this.isPaused || (capturedEpoch !== null && capturedEpoch !== this.engineEpoch)) return false;
     if (this.minutePaceCooldownEnabled && nowMs < this.minutePaceUntil) return false;
+    if (nowMs < this.simultaneousCooldownUntil || nowMs < this.rateLimitCooldownUntil || nowMs < this.serverBackoffUntil) return false;
     if (this.activeProcessingCount >= this.maxProcessingCap) return false;
     if (this.maxSessionWins > 0 && this.sessionWinsCount >= this.maxSessionWins) {
       this.pauseEngine(`AUTO_STOP_${this.maxSessionWins}_WINS`);
@@ -1961,13 +2008,24 @@ export class SingularityEngine {
       const req = client.request(reqHeaders, { endStream: false });
       let timedOut = false;
 
-      req.setTimeout(2000, () => {
+      req.setTimeout(this.claimTimeoutMs, () => {
         timedOut = true;
+        const wasQuarantined = this.quarantinedInFlight.has(orderId);
         try { req.close(http2.constants.NGHTTP2_CANCEL); } catch {}
         this.inFlight.delete(orderId);
         this.quarantinedInFlight.delete(orderId);
         this.failedIds.set(orderId, Date.now() + 60000);
-        this.initHttp2Session(slot);
+        if (!client || client.destroyed || client.closed) {
+          this.initHttp2Session(slot);
+        }
+        this.log('CLAIM:TIMEOUT', `${orderId.slice(0, 8)} timed out (>${this.claimTimeoutMs}ms); keeping healthy H2 session.`);
+        if (!wasQuarantined && !this.isPaused) {
+          this.broadcastSse({
+            type: 'ENGINE_NOTICE',
+            health: 'INFO',
+            message: 'Claim timed out — skipped order and continuing.'
+          });
+        }
       });
 
       req.end('{}');
@@ -1987,6 +2045,7 @@ export class SingularityEngine {
       });
 
       req.on('error', () => {
+        if (timedOut) return;
         this.inFlight.delete(orderId);
         this.quarantinedInFlight.delete(orderId);
         this.failedIds.set(orderId, Date.now() + 5000);
@@ -2060,7 +2119,17 @@ export class SingularityEngine {
         lower.includes('jwt')
       ));
     const isDebounce = statusCode === 429 && (errCode === 'ERROR_DEBOUNCE' || lower.includes('processed'));
-    const isTakenOrClosed = !isAuthErr && (
+    const isMaxSimultaneous = !isAuthErr && (
+      errCode === 'ERROR_PAYOUT_MAX_SIMULTANEOUS_COUNT_IS_REACHED' ||
+      (statusCode === 424 && errCode !== 'ERROR_COMMON' && errCode !== 'ERROR_PAYOUT_ALREADY_PROCESSED' &&
+        (lower.includes('max_simultaneous') || lower.includes('simultaneous')))
+    );
+    const isOrderLocked = !isAuthErr && (
+      (statusCode === 424 && errCode === 'ERROR_COMMON') ||
+      lower.includes("can't load search request with lock")
+    );
+    const isAlreadyProcessed = !isAuthErr && !isDebounce && errCode === 'ERROR_PAYOUT_ALREADY_PROCESSED';
+    const isTakenOrClosed = !isAuthErr && !isMaxSimultaneous && !isOrderLocked && !isAlreadyProcessed && (
       statusCode === 409 ||
       errCode === 'ERROR_PAYOUT_ALREADY_ACCEPTED' ||
       errCode === 'ERROR_PAYOUT_NOT_AVAILABLE' ||
@@ -2076,7 +2145,7 @@ export class SingularityEngine {
         lower.includes('closed')
       ))
     );
-    const isLimitOrBalance = !isAuthErr && !isTakenOrClosed && (
+    const isLimitOrBalance = !isAuthErr && !isTakenOrClosed && !isMaxSimultaneous && !isOrderLocked && !isAlreadyProcessed && statusCode !== 424 && (
       statusCode === 423 ||
       lower.includes('first_n_amount') ||
       lower.includes('limit') ||
@@ -2160,16 +2229,68 @@ export class SingularityEngine {
         message: `Payout outside account limit${amtLabel}${tag} — skipped.`
       });
       this.pivotToNextOrder(orderId);
-    } else if (statusCode === 424 || errCode === 'ERROR_PAYOUT_ALREADY_PROCESSED' || lower.includes('simultaneous')) {
+    } else if (isMaxSimultaneous) {
       this.consecutiveErrors = 0;
-      this.log('CLAIM:BUSY', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'BUSY'}) in ${latency}ms`);
+      if (this.reprobeTimers.has(orderId)) {
+        clearTimeout(this.reprobeTimers.get(orderId));
+        this.reprobeTimers.delete(orderId);
+      }
+      this.debounceAttempts.delete(orderId);
+      this.log('CLAIM:SIMULTANEOUS', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'MAX_SIMULTANEOUS'}) in ${latency}ms — cooling ${Math.round(this.simultaneousCooldownMs / 1000)}s`);
+      this.failedIds.set(orderId, Date.now() + 30000);
+      this.simultaneousCooldownUntil = Date.now() + this.simultaneousCooldownMs;
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'INFO',
+        message: 'Max simultaneous payouts reached — finish active payout first.'
+      });
+    } else if (isOrderLocked) {
+      this.consecutiveErrors = 0;
+      if (this.reprobeTimers.has(orderId)) {
+        clearTimeout(this.reprobeTimers.get(orderId));
+        this.reprobeTimers.delete(orderId);
+      }
+      this.debounceAttempts.delete(orderId);
+      this.log('CLAIM:LOCK', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'LOCK'}) in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
         health: 'INFO',
-        message: 'Active payout slot busy — continuing.'
+        message: 'Order locked (DB contention) — skipping.'
       });
-      this.pivotToNextOrder(orderId);
+      this.pivotToNextOrder(orderId, { bypassSpacing: false });
+    } else if (isAlreadyProcessed) {
+      this.consecutiveErrors = 0;
+      if (this.reprobeTimers.has(orderId)) {
+        clearTimeout(this.reprobeTimers.get(orderId));
+        this.reprobeTimers.delete(orderId);
+      }
+      this.debounceAttempts.delete(orderId);
+      this.log('CLAIM:PROCESSED', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'PROCESSED'}) in ${latency}ms`);
+      this.failedIds.set(orderId, Date.now() + 30000);
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'INFO',
+        message: 'Payout already processed — moving to next.'
+      });
+      this.pivotToNextOrder(orderId, { bypassSpacing: false });
+    } else if (statusCode === 424) {
+      this.consecutiveErrors = 0;
+      if (this.reprobeTimers.has(orderId)) {
+        clearTimeout(this.reprobeTimers.get(orderId));
+        this.reprobeTimers.delete(orderId);
+      }
+      this.debounceAttempts.delete(orderId);
+      const shortDetail = (errCode || rawMsg).replace(/[\r\n]+/g, ' ').slice(0, 40);
+      const reasonTag = shortDetail ? `424: ${shortDetail}` : '424';
+      this.log('CLAIM:424', `${orderId.slice(0, 8)} (₹${fiatAmount}) ${reasonTag} in ${latency}ms`);
+      this.failedIds.set(orderId, Date.now() + 30000);
+      this.broadcastSse({
+        type: 'ENGINE_NOTICE',
+        health: 'INFO',
+        message: `Payout not accepted (${reasonTag}) — moving to next.`
+      });
+      this.pivotToNextOrder(orderId, { bypassSpacing: false });
     } else if (isAuthErr) {
       this.log('CLAIM:AUTH', `${orderId.slice(0, 8)} HTTP ${statusCode} (${errCode || 'AUTH'}) in ${latency}ms`);
       this.consecutiveErrors += 1;
