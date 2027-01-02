@@ -322,17 +322,26 @@ export function extractTokenExpiryMs(token) {
 }
 
 export function normalizeFilterBounds(rawMin, rawMax, fallbackMin = 10000, fallbackMax = 100000) {
-  const parseNum = (val) => {
-    if (val === undefined || val === null || val === '') return NaN;
+  const parseNum = (val, treatBlankAsZero = false) => {
+    if (val === undefined || val === null) return NaN;
     if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
-    const cleaned = String(val).replace(/[^\d.-]/g, '').trim();
-    if (!cleaned) return NaN;
+    const trimmed = String(val).trim().toLowerCase();
+    if (!trimmed) return treatBlankAsZero ? 0 : NaN;
+    if (trimmed === 'max' || trimmed === 'unlimited' || trimmed === 'inf' || trimmed === '∞' || trimmed === 'none') {
+      return treatBlankAsZero ? 0 : NaN;
+    }
+    let multiplier = 1;
+    if (trimmed.endsWith('k')) multiplier = 1000;
+    else if (trimmed.endsWith('lac') || trimmed.endsWith('lakh') || trimmed.endsWith('l')) multiplier = 100000;
+    else if (trimmed.endsWith('m')) multiplier = 1000000;
+    const cleaned = trimmed.replace(/[^\d.-]/g, '').trim();
+    if (!cleaned) return treatBlankAsZero ? 0 : NaN;
     const n = Number(cleaned);
-    return Number.isFinite(n) ? n : NaN;
+    return Number.isFinite(n) ? Math.trunc(n * multiplier) : NaN;
   };
 
-  const pMin = parseNum(rawMin);
-  const pMax = parseNum(rawMax);
+  const pMin = parseNum(rawMin, false);
+  const pMax = parseNum(rawMax, true);
   let min = Number.isFinite(pMin) ? Math.max(0, pMin) : Math.max(0, Number(fallbackMin) || 0);
   let max = Number.isFinite(pMax)
     ? (pMax <= 0 ? 0 : pMax)
@@ -1411,14 +1420,14 @@ export class SingularityEngine {
     if (typeof raw !== 'string' || !raw) return;
     this.wsLastMessage = Date.now();
 
-    if (raw === 'ping') {
+    if (raw === 'ping' || raw.includes('"type":"ping"') || raw.includes('"type": "ping"')) {
       const sock = source === 'A' ? this.wsClient : this.wsClientB;
       if (sock?.readyState === 1) {
         try { sock.send('pong'); } catch {}
       }
       return;
     }
-    if (raw === 'pong' || raw.includes('"type":"ping"') || raw.includes('"type": "ping"')) return;
+    if (raw === 'pong') return;
 
     let payoutId = null;
     let fiatAmount = 0;
@@ -1887,7 +1896,8 @@ export class SingularityEngine {
     if (wasQuarantined || this.isPaused) return;
 
     const lower = String(responseData || '').toLowerCase();
-    const errCode = String(body?.error || body?.code || '').toUpperCase();
+    const errCode = String(body?.error || body?.code || '').trim().toUpperCase();
+    const rawMsg = String(body?.message || '').trim();
     const isAuthErr =
       statusCode === 401 ||
       statusCode === 403 ||
@@ -1911,8 +1921,19 @@ export class SingularityEngine {
         lower.includes('closed')
       ))
     );
+    const isLimitOrBalance = !isAuthErr && !isTakenOrClosed && (
+      statusCode === 423 ||
+      lower.includes('first_n_amount') ||
+      lower.includes('limit') ||
+      lower.includes('balance') ||
+      lower.includes('insufficient') ||
+      lower.includes('exceed') ||
+      lower.includes('minimum') ||
+      lower.includes('maximum')
+    );
 
     if (isDebounce) {
+      this.log('CLAIM:DEBOUNCE', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} in ${latency}ms`);
       const attempts = (this.debounceAttempts.get(orderId) || 0) + 1;
       this.debounceAttempts.set(orderId, attempts);
       if (attempts <= this.maxDebounceAttempts) {
@@ -1938,6 +1959,7 @@ export class SingularityEngine {
       }
       this.pivotToNextOrder(orderId);
     } else if (isTakenOrClosed) {
+      this.log('CLAIM:TAKEN', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'TAKEN'}) in ${latency}ms`);
       if (this.reprobeTimers.has(orderId)) {
         clearTimeout(this.reprobeTimers.get(orderId));
         this.reprobeTimers.delete(orderId);
@@ -1951,6 +1973,7 @@ export class SingularityEngine {
       });
       this.pivotToNextOrder(orderId);
     } else if (statusCode === 429) {
+      this.log('CLAIM:RATE', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP 429 (${errCode || 'RATE'}) in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
@@ -1959,6 +1982,7 @@ export class SingularityEngine {
       });
       this.pivotToNextOrder(orderId);
     } else if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
+      this.log('CLAIM:SERVER', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
@@ -1966,15 +1990,19 @@ export class SingularityEngine {
         message: 'Temporary server hiccup — continuing.'
       });
       this.pivotToNextOrder(orderId);
-    } else if (statusCode === 423 || lower.includes('first_n_amount')) {
+    } else if (isLimitOrBalance) {
+      this.log('CLAIM:LIMIT', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || rawMsg || 'LIMIT'}) in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 60000);
+      const amtLabel = fiatAmount > 0 ? ` (₹${Math.round(fiatAmount)})` : '';
+      const tag = errCode ? ` [${errCode}]` : '';
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
         health: 'INFO',
-        message: 'Payout outside limit — skipped.'
+        message: `Payout outside account limit${amtLabel}${tag} — skipped.`
       });
       this.pivotToNextOrder(orderId);
-    } else if (statusCode === 424 || lower.includes('simultaneous')) {
+    } else if (statusCode === 424 || errCode === 'ERROR_PAYOUT_ALREADY_PROCESSED' || lower.includes('simultaneous')) {
+      this.log('CLAIM:BUSY', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} (${errCode || 'BUSY'}) in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
@@ -1983,6 +2011,7 @@ export class SingularityEngine {
       });
       this.pivotToNextOrder(orderId);
     } else if (isAuthErr) {
+      this.log('CLAIM:AUTH', `${orderId.slice(0, 8)} HTTP ${statusCode} (${errCode || 'AUTH'}) in ${latency}ms`);
       this.consecutiveErrors += 1;
       this.failedIds.set(orderId, Date.now() + 20000);
       if (this.consecutiveErrors >= this.maxConsecutiveErrors) {
@@ -1995,11 +2024,14 @@ export class SingularityEngine {
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Session check warning — continuing.' });
       }
     } else {
+      const shortDetail = (errCode || rawMsg).replace(/[\r\n]+/g, ' ').slice(0, 40);
+      this.log('CLAIM:REJECT', `${orderId.slice(0, 8)} (₹${fiatAmount}) HTTP ${statusCode} ${shortDetail} in ${latency}ms`);
       this.failedIds.set(orderId, Date.now() + 30000);
+      const reasonTag = shortDetail ? `${statusCode}: ${shortDetail}` : `${statusCode}`;
       this.broadcastSse({
         type: 'ENGINE_NOTICE',
         health: 'INFO',
-        message: 'Payout not accepted — moving to next.'
+        message: `Payout not accepted (${reasonTag}) — moving to next.`
       });
       this.pivotToNextOrder(orderId);
     }

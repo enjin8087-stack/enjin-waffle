@@ -106,13 +106,18 @@ class SingularitySafetyTest {
             assertEquals(0, engine.consecutiveErrors.get())
             assertEquals(SliderHealth.INFO, notices.last().first)
 
-            // Non-debounce 429 & 503 & 423 -> INFO notice only, no fatal error or stop
+            // Non-debounce 429 & 503 & 423 & unrecognized 400 -> INFO notice only, no fatal error or stop
             engine.handleClaimHttpResponse("order-11111111", 25000.0, 429, """{"error":"TOO_MANY_REQUESTS"}""", 12L, false)
             engine.handleClaimHttpResponse("order-22222222", 25000.0, 503, "Service Unavailable", 12L, false)
-            engine.handleClaimHttpResponse("order-33333333", 25000.0, 423, """{"error":"FIRST_N_AMOUNT"}""", 12L, false)
+            engine.handleClaimHttpResponse("order-33333333", 45000.0, 423, """{"error":"FIRST_N_AMOUNT"}""", 12L, false)
+            assertTrue(notices.last().second.contains("limit", ignoreCase = true))
+            assertTrue(notices.last().second.contains("FIRST_N_AMOUNT"))
+            engine.handleClaimHttpResponse("order-44444444", 45000.0, 400, """{"error":"CUSTOM_RULE"}""", 12L, false)
+            assertTrue(notices.last().second.contains("400: CUSTOM_RULE"))
             assertFalse(engine.isPaused.get())
             assertEquals(0, engine.consecutiveErrors.get())
             assertTrue(engine.failedIds.containsKey("order-33333333"))
+            assertTrue(engine.failedIds.containsKey("order-44444444"))
 
             // Sliding 60s budget caps dispatches at maxClaimsPerMinute
             val now = System.currentTimeMillis()
@@ -512,8 +517,8 @@ class SingularitySafetyTest {
         val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:$port", renderUrl = "")
         try {
             assertEquals(12L, SingularityEngine.H2_PING_INTERVAL_SEC)
-            assertEquals(20L, SingularityEngine.TRANSPORT_MAINT_INTERVAL_SEC)
-            assertEquals(90L, SingularityEngine.CLAIM_POOL_KEEPALIVE_SEC)
+            assertEquals(10L, SingularityEngine.TRANSPORT_MAINT_INTERVAL_SEC)
+            assertEquals(300L, SingularityEngine.CLAIM_POOL_KEEPALIVE_SEC)
 
             // 1. Expiring DNS cache refreshes proactively without throwing
             val dnsCalls = AtomicInteger(0)

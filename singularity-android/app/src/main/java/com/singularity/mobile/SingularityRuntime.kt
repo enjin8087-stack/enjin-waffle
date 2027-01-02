@@ -25,6 +25,9 @@ object SingularityRuntime : SingularityEngine.Listener {
     @Volatile
     var lastUpdateCheckMs: Long = 0L
 
+    @Volatile
+    private var lastNotifStateKey: String? = null
+
     fun shouldCheckUpdates(nowMs: Long = System.currentTimeMillis()): Boolean {
         return lastUpdateCheckMs == 0L || (nowMs - lastUpdateCheckMs) >= 120_000L
     }
@@ -53,18 +56,30 @@ object SingularityRuntime : SingularityEngine.Listener {
     fun syncBackgroundService(context: Context, snapshot: SingularityStatusSnapshot = engine.getStatusSnapshot()) {
         val ctx = context.applicationContext
         if (snapshot.authenticated && !snapshot.isPaused) {
+            lastNotifStateKey = buildNotifStateKey(snapshot)
             SingularityForegroundService.start(ctx)
         } else {
+            lastNotifStateKey = null
             SingularityForegroundService.stop(ctx)
         }
+    }
+
+    private fun buildNotifStateKey(snapshot: SingularityStatusSnapshot): String {
+        return "${snapshot.authenticated}:${snapshot.isPaused}:${snapshot.wsConnected}:" +
+            "${snapshot.sessionWinsCount}/${snapshot.maxSessionWins}:${snapshot.minutePaceRemainingSec}"
     }
 
     override fun onSnapshot(snapshot: SingularityStatusSnapshot) {
         val ctx = appContext
         if (ctx != null) {
             if (snapshot.authenticated && !snapshot.isPaused) {
-                SingularityForegroundService.updateNotification(ctx, snapshot)
+                val stateKey = buildNotifStateKey(snapshot)
+                if (stateKey != lastNotifStateKey) {
+                    lastNotifStateKey = stateKey
+                    SingularityForegroundService.updateNotification(ctx, snapshot)
+                }
             } else {
+                lastNotifStateKey = null
                 SingularityForegroundService.stop(ctx)
             }
         }

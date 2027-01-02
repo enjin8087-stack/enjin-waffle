@@ -314,6 +314,8 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
 
         btnFilterCustom.setOnClickListener {
             customFilterMode = true
+            etMinAmount.setText(currentSnapshot.minAmount.toString())
+            etMaxAmount.setText(currentSnapshot.maxAmount.toString())
             renderSnapshot(currentSnapshot)
         }
 
@@ -446,6 +448,15 @@ class MainActivity : AppCompatActivity(), SingularityEngine.Listener {
         loginCard.visibility = View.GONE
         controlView.visibility = View.VISIBLE
         borderSliderTrack.visibility = View.VISIBLE
+
+        if (!customFilterMode &&
+            (snapshot.minAmount != SingularityConfig.DEFAULT_MIN_AMOUNT ||
+                snapshot.maxAmount != SingularityConfig.DEFAULT_MAX_AMOUNT)
+        ) {
+            customFilterMode = true
+            etMinAmount.setText(snapshot.minAmount.toString())
+            etMaxAmount.setText(snapshot.maxAmount.toString())
+        }
 
         if (!snapshot.username.isNullOrBlank()) {
             tvUserChip.text = snapshot.username

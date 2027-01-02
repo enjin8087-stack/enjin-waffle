@@ -140,15 +140,27 @@ object SingularityProtocol {
         fallbackMin: Long = SingularityConfig.DEFAULT_MIN_AMOUNT,
         fallbackMax: Long = SingularityConfig.DEFAULT_MAX_AMOUNT
     ): Pair<Long, Long> {
-        fun parseLongOrNull(raw: String?): Long? {
+        fun parseLongOrNull(raw: String?, treatBlankAsZero: Boolean = false): Long? {
             if (raw == null) return null
-            val cleaned = raw.replace(Regex("[^0-9.]"), "").trim()
-            if (cleaned.isEmpty()) return null
-            return cleaned.toDoubleOrNull()?.toLong()
+            val trimmed = raw.trim().lowercase()
+            if (trimmed.isEmpty()) return if (treatBlankAsZero) 0L else null
+            if (trimmed == "max" || trimmed == "unlimited" || trimmed == "inf" || trimmed == "∞" || trimmed == "none") {
+                return if (treatBlankAsZero) 0L else null
+            }
+            val multiplier = when {
+                trimmed.endsWith("k") -> 1_000.0
+                trimmed.endsWith("lac") || trimmed.endsWith("lakh") || trimmed.endsWith("l") -> 100_000.0
+                trimmed.endsWith("m") -> 1_000_000.0
+                else -> 1.0
+            }
+            val cleaned = trimmed.replace(Regex("[^0-9.]"), "").trim()
+            if (cleaned.isEmpty()) return if (treatBlankAsZero) 0L else null
+            val base = cleaned.toDoubleOrNull() ?: return null
+            return (base * multiplier).toLong()
         }
 
-        val pMin = parseLongOrNull(rawMin)
-        val pMax = parseLongOrNull(rawMax)
+        val pMin = parseLongOrNull(rawMin, treatBlankAsZero = false)
+        val pMax = parseLongOrNull(rawMax, treatBlankAsZero = true)
         var min = (pMin ?: fallbackMin).coerceAtLeast(0L)
         var max = if (pMax != null) {
             if (pMax <= 0L) 0L else pMax

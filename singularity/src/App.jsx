@@ -56,6 +56,13 @@ export default function App() {
       (event) => {
         if (event.status) {
           setStatus(event.status);
+          const sMin = Number(event.status.minAmount ?? 10000);
+          const sMax = Number(event.status.maxAmount ?? 100000);
+          if (sMin !== 10000 || sMax !== 100000) {
+            setFilterMode('custom');
+            setMinInput(String(sMin));
+            setMaxInput(String(sMax));
+          }
           if (!event.status.authenticated) {
             setSliderPercent(22);
             setSliderState('idle');
@@ -178,9 +185,7 @@ export default function App() {
 
   const handleApplyCustom = async (e) => {
     e.preventDefault();
-    const min = Math.max(0, Number(minInput) || 0);
-    const max = Math.max(0, Number(maxInput) || 0);
-    const res = await engineClient.updateFilter({ minAmount: min, maxAmount: max });
+    const res = await engineClient.updateFilter({ minAmount: minInput, maxAmount: maxInput });
     if (res.ok && res.data?.status) {
       setMinInput(String(res.data.status.minAmount));
       setMaxInput(String(res.data.status.maxAmount));

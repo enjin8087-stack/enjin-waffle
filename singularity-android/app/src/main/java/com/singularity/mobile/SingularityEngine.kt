@@ -101,8 +101,8 @@ class SingularityEngine(
         const val WS_STALE_THRESHOLD_MS = 25_000L
         const val WS_HEALTH_CHECK_INTERVAL_SEC = 10L
         const val H2_PING_INTERVAL_SEC = 12L
-        const val TRANSPORT_MAINT_INTERVAL_SEC = 20L
-        const val CLAIM_POOL_KEEPALIVE_SEC = 90L
+        const val TRANSPORT_MAINT_INTERVAL_SEC = 10L
+        const val CLAIM_POOL_KEEPALIVE_SEC = 300L
         const val SNAPSHOT_DEBOUNCE_MS = 30_000L
     }
 
@@ -1563,7 +1563,8 @@ class SingularityEngine(
 
         val bodyJson = try { JSONObject(respText) } catch (_: Exception) { null }
         val lower = respText.lowercase()
-        val errCode = (bodyJson?.optString("error") ?: bodyJson?.optString("code") ?: "").uppercase()
+        val errCode = (bodyJson?.optString("error") ?: bodyJson?.optString("code") ?: "").trim().uppercase()
+        val rawMsg = (bodyJson?.optString("message") ?: "").trim()
         val isAuthErr = status == 401 ||
             status == 403 ||
             lower.contains("unauthorized") ||
@@ -1585,6 +1586,16 @@ class SingularityEngine(
                 lower.contains("accepted") ||
                 lower.contains("closed")
             ))
+        )
+        val isLimitOrBalance = !isAuthErr && !isTakenOrClosed && (
+            status == 423 ||
+            lower.contains("first_n_amount") ||
+            lower.contains("limit") ||
+            lower.contains("balance") ||
+            lower.contains("insufficient") ||
+            lower.contains("exceed") ||
+            lower.contains("minimum") ||
+            lower.contains("maximum")
         )
 
         if (isDebounce) {
@@ -1625,9 +1636,11 @@ class SingularityEngine(
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
             listener?.onEngineNotice(SliderHealth.INFO, "Temporary server hiccup — continuing.")
             pivotToNextOrder(orderId)
-        } else if (status == 423 || lower.contains("first_n_amount")) {
+        } else if (isLimitOrBalance) {
             failedIds[orderId] = System.currentTimeMillis() + 60_000L
-            listener?.onEngineNotice(SliderHealth.INFO, "Payout outside limit — skipped.")
+            val amtLabel = if (fiatAmount > 0.0) " (₹${fiatAmount.toLong()})" else ""
+            val tag = errCode.takeIf { it.isNotEmpty() }?.let { " [$it]" } ?: ""
+            listener?.onEngineNotice(SliderHealth.INFO, "Payout outside account limit$amtLabel$tag — skipped.")
             pivotToNextOrder(orderId)
         } else if (status == 424 || errCode == "ERROR_PAYOUT_ALREADY_PROCESSED" || lower.contains("simultaneous")) {
             reprobeTimers.remove(orderId)?.cancel(false)
@@ -1649,7 +1662,11 @@ class SingularityEngine(
             }
         } else {
             failedIds[orderId] = System.currentTimeMillis() + 30_000L
-            listener?.onEngineNotice(SliderHealth.INFO, "Payout not accepted — moving to next.")
+            val shortDetail = (errCode.takeIf { it.isNotEmpty() } ?: rawMsg)
+                .replace(Regex("[\\r\\n]+"), " ")
+                .take(40)
+            val reasonTag = if (shortDetail.isNotEmpty()) "$status: $shortDetail" else "$status"
+            listener?.onEngineNotice(SliderHealth.INFO, "Payout not accepted ($reasonTag) — moving to next.")
             pivotToNextOrder(orderId)
         }
 

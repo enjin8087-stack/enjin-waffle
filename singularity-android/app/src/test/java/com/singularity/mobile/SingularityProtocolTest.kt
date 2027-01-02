@@ -32,6 +32,9 @@ class SingularityProtocolTest {
         assertEquals(10000L to 100000L, SingularityProtocol.normalizeFilterBounds("10000", "100000"))
         assertEquals(20000L to 90000L, SingularityProtocol.normalizeFilterBounds("90000", "20000"))
         assertEquals(5000L to 0L, SingularityProtocol.normalizeFilterBounds("5000", "0"))
+        assertEquals(40000L to 0L, SingularityProtocol.normalizeFilterBounds("40k", ""))
+        assertEquals(40000L to 0L, SingularityProtocol.normalizeFilterBounds("40000", "max"))
+        assertEquals(40000L to 100000L, SingularityProtocol.normalizeFilterBounds("40000", null, 10000L, 100000L))
     }
 
     @Test

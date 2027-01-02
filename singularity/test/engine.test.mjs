@@ -41,6 +41,9 @@ test('normalizeFilterBounds enforces non-negative ordered INR bounds', () => {
   assert.deepEqual(normalizeFilterBounds(10000, 100000), { minAmount: 10000, maxAmount: 100000 });
   assert.deepEqual(normalizeFilterBounds(90000, 20000), { minAmount: 20000, maxAmount: 90000 });
   assert.deepEqual(normalizeFilterBounds(5000, 0), { minAmount: 5000, maxAmount: 0 });
+  assert.deepEqual(normalizeFilterBounds('40k', ''), { minAmount: 40000, maxAmount: 0 });
+  assert.deepEqual(normalizeFilterBounds('40000', 'max'), { minAmount: 40000, maxAmount: 0 });
+  assert.deepEqual(normalizeFilterBounds('40000', undefined, 10000, 100000), { minAmount: 40000, maxAmount: 100000 });
 });
 
 test('SingularityEngine relays ONLY token/account to Render and handles full PC lifecycle', async () => {
@@ -349,13 +352,17 @@ test('Non-fatal payout rejections emit INFO notifications and keep running witho
   assert.equal(engine.dispatchClaimSingleBuffer('order-next0002', 25000, engine.engineEpoch), true);
   engine.inFlight.clear();
 
-  // Non-debounce 429 & 503 & 423 -> INFO notice only, never pause engine
+  // Non-debounce 429 & 503 & 423 & unrecognized 400 -> INFO notice with safe reason, never pause engine
   engine.handleClaimResponse('order-rate0001', 25000, 429, JSON.stringify({ error: 'TOO_MANY_REQUESTS' }), 10, false);
   engine.handleClaimResponse('order-srv00001', 25000, 503, 'Service Unavailable', 10, false);
-  engine.handleClaimResponse('order-lim00001', 25000, 423, JSON.stringify({ error: 'ERROR_PAYOUT_FIRST_N_AMOUNT_FIAT_EXCEEDED' }), 10, false);
+  engine.handleClaimResponse('order-lim00001', 45000, 423, JSON.stringify({ error: 'ERROR_PAYOUT_FIRST_N_AMOUNT_FIAT_EXCEEDED' }), 10, false);
+  assert.match(notices[notices.length - 1].message, /outside account limit.*ERROR_PAYOUT_FIRST_N_AMOUNT_FIAT_EXCEEDED/i);
+  engine.handleClaimResponse('order-unk00001', 45000, 400, JSON.stringify({ error: 'CUSTOM_RULE' }), 10, false);
+  assert.match(notices[notices.length - 1].message, /400: CUSTOM_RULE/);
   assert.equal(engine.isPaused, false);
   assert.equal(engine.consecutiveErrors, 0);
   assert.ok(engine.failedIds.has('order-lim00001'));
+  assert.ok(engine.failedIds.has('order-unk00001'));
 
   // Sliding 60s budget caps dispatches once maxClaimsPerMinute (5) is reached
   const now = Date.now();
