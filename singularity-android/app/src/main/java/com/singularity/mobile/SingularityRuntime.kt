@@ -100,7 +100,13 @@ object SingularityRuntime : SingularityEngine.Listener {
     }
 
     override fun onAuthExpired(message: String) {
-        appContext?.let { SingularityForegroundService.stop(it) }
+        val ctx = appContext
+        if (ctx != null) {
+            SingularityForegroundService.stop(ctx)
+            if (uiListener == null) {
+                SingularityForegroundService.postAlertNotification(ctx, "Singularity Paused", message)
+            }
+        }
         uiListener?.onAuthExpired(message)
     }
 
@@ -109,6 +115,9 @@ object SingularityRuntime : SingularityEngine.Listener {
         if (ctx != null) {
             if (health == SliderHealth.FATAL) {
                 SingularityForegroundService.stop(ctx)
+                if (uiListener == null) {
+                    SingularityForegroundService.postAlertNotification(ctx, "Singularity Paused", message)
+                }
             } else if (health == SliderHealth.INFO || health == SliderHealth.WAIT) {
                 SingularityForegroundService.postNoticeUpdate(ctx, message)
             }

@@ -606,6 +606,11 @@ class SingularitySafetyTest {
             assertEquals(1, engine.getStatusSnapshot().activeProcessingCount)
 
             // 3. Overlapping renewal MUST keep engine running and preserve counters/slots/pacer
+            //    and preserve existing cookies when renewal omits Set-Cookie
+            val renewNoCookieRes = engine.activateSession(freshJwt, null, isRenewal = true)
+            assertTrue(renewNoCookieRes.ok)
+            assertEquals("sid=old", engine.cookies)
+
             val renewRes = engine.activateSession(freshJwt, "sid=new", isRenewal = true)
             assertTrue(renewRes.ok)
             assertEquals(freshJwt, engine.token)
@@ -617,9 +622,10 @@ class SingularitySafetyTest {
             assertTrue(engine.getStatusSnapshot().minutePaceActive)
             assertEquals(0, engine.consecutiveErrors.get())
 
-            // 4. Fresh manual login still pauses and resets counters
+            // 4. Fresh manual login still pauses, resets counters, and replaces cookies (even with null)
             val freshManual = engine.activateSession(initialJwt, null, isRenewal = false)
             assertTrue(freshManual.ok)
+            assertEquals(null, engine.cookies)
             assertTrue(engine.isPaused.get())
             assertEquals(0, engine.getStatusSnapshot().sessionWinsCount)
             assertEquals(0, engine.getStatusSnapshot().activeProcessingCount)
@@ -938,6 +944,154 @@ class SingularitySafetyTest {
             )
             assertFalse(engine.isPaused.get())
         } finally {
+            running.set(false)
+            engine.shutdown()
+            try { server.close() } catch (_: Exception) {}
+            acceptThread.interrupt()
+        }
+    }
+
+    @Test
+    fun authBurstDuringInFlightRenewalDoesNotStopEngineAndWsAuthCloseTriggersRenewal() {
+        val loginStarted = CountDownLatch(1)
+        val allowLoginReply = CountDownLatch(1)
+        val loginCount = AtomicInteger(0)
+        val wsAuthCloseRenewLatch = CountDownLatch(1)
+        val wsCloseMode = AtomicBoolean(false)
+        val running = AtomicBoolean(true)
+        val freshJwt = makeFakeJwt("burst_renew_user", 7200L)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val reqLine = reader.readLine() ?: return@use
+                            var contentLength = 0
+                            var wsKey = ""
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                                if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                                    contentLength = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                                } else if (h.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
+                                    wsKey = h.substringAfter(':').trim()
+                                }
+                            }
+                            if (contentLength > 0) {
+                                val buf = CharArray(contentLength)
+                                var read = 0
+                                while (read < contentLength) {
+                                    val r = reader.read(buf, read, contentLength - read)
+                                    if (r < 0) break
+                                    read += r
+                                }
+                            }
+                            if (reqLine.contains("/api/login")) {
+                                val n = loginCount.incrementAndGet()
+                                if (n == 2) {
+                                    loginStarted.countDown()
+                                    allowLoginReply.await(5, TimeUnit.SECONDS)
+                                } else if (wsCloseMode.get()) {
+                                    wsAuthCloseRenewLatch.countDown()
+                                }
+                                val body = """{"token":"$freshJwt"}"""
+                                val bytes = body.toByteArray(Charsets.UTF_8)
+                                val headers = if (n == 1) {
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: sid=keepme; Path=/; HttpOnly\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                } else {
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                }
+                                s.getOutputStream().write(headers.toByteArray(Charsets.UTF_8))
+                                s.getOutputStream().write(bytes)
+                                s.getOutputStream().flush()
+                                return@use
+                            }
+                            if (reqLine.contains("/sock/topic/notification") && wsKey.isNotEmpty()) {
+                                val sha1 = java.security.MessageDigest.getInstance("SHA-1")
+                                val accept = java.util.Base64.getEncoder().encodeToString(
+                                    sha1.digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.UTF_8))
+                                )
+                                val out = s.getOutputStream()
+                                out.write(
+                                    ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+                                        .toByteArray(Charsets.UTF_8)
+                                )
+                                out.flush()
+                                if (wsCloseMode.get()) {
+                                    // Send RFC 6455 close frame with status 1008 (Policy Violation)
+                                    out.write(byteArrayOf(0x88.toByte(), 0x02, 0x03, 0xF0.toByte()))
+                                    out.flush()
+                                } else {
+                                    // Send normal close frame 1000 so onFailure doesn't pollute wsAFailures
+                                    out.write(byteArrayOf(0x88.toByte(), 0x02, 0x03, 0xE8.toByte()))
+                                    out.flush()
+                                }
+                                Thread.sleep(100)
+                                return@use
+                            }
+                            val resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                            s.getOutputStream().flush()
+                        }
+                    }.apply { isDaemon = true; start() }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SingularityEngine(targetOrigin = "http://127.0.0.1:${server.localPort}", renderUrl = "")
+        val fatals = CopyOnWriteArrayList<String>()
+        engine.listener = object : SingularityEngine.Listener {
+            override fun onSnapshot(snapshot: SingularityStatusSnapshot) {}
+            override fun onOrderArrived(orderId: String, fiatAmount: Double) {}
+            override fun onWin(orderId: String, fiatAmount: Double, latencyMs: Long) {}
+            override fun onAuthExpired(message: String) { fatals.add(message) }
+            override fun onEngineNotice(health: SliderHealth, message: String) {
+                if (health == SliderHealth.FATAL) fatals.add(message)
+            }
+        }
+        try {
+            engine.renewalCooldownMs = 0L
+            assertTrue(engine.loginWithCredentials("burst_renew_user", "pw", null).ok)
+            assertEquals("sid=keepme", engine.cookies)
+            engine.startEngine()
+            assertFalse(engine.isPaused.get())
+
+            // 1. Burst of 4 consecutive 401s while overlapping renewal is in flight MUST NOT stop engine
+            engine.handleClaimHttpResponse("ord-burst-401-1", 20000.0, 401, """{"error":"Unauthorized"}""", 10L, false)
+            assertTrue("Expected renewal login to start", loginStarted.await(3, TimeUnit.SECONDS))
+            assertTrue(engine.isRenewingTokenInFlight())
+            for (i in 2..4) {
+                engine.handleClaimHttpResponse("ord-burst-401-$i", 20000.0, 401, """{"error":"Unauthorized"}""", 10L, false)
+            }
+            assertFalse("Engine must not stop while renewal is in flight", engine.isPaused.get())
+            assertTrue("No FATAL/authExpired should fire during in-flight renewal", fatals.isEmpty())
+
+            allowLoginReply.countDown()
+            val deadline = System.currentTimeMillis() + 3000L
+            while (engine.isRenewingTokenInFlight() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(15)
+            }
+            assertFalse(engine.isPaused.get())
+            assertEquals(0, engine.consecutiveErrors.get())
+            assertEquals("sid=keepme", engine.cookies)
+
+            // 2. Repeated WS close code 1008 triggers overlapping renewal even without onFailure
+            val loginBeforeWsClose = loginCount.get()
+            wsCloseMode.set(true)
+            engine.startEngine()
+            assertTrue(
+                "Expected WS close code 1008 to trigger renewal (loginCount=${loginCount.get()})",
+                wsAuthCloseRenewLatch.await(15, TimeUnit.SECONDS)
+            )
+            assertTrue(loginCount.get() > loginBeforeWsClose)
+            assertFalse(engine.isPaused.get())
+        } finally {
+            allowLoginReply.countDown()
             running.set(false)
             engine.shutdown()
             try { server.close() } catch (_: Exception) {}

@@ -41,10 +41,22 @@ class SingularityForegroundService : Service() {
             snap = SingularityRuntime.engine.startEngine()
         }
         val notification = buildLiveNotification(this, snap)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(LIVE_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(LIVE_NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(LIVE_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(LIVE_NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            if (snap.authenticated && !snap.isPaused) {
+                postAlertNotification(
+                    this,
+                    "Singularity Background Paused",
+                    "Android prevented background mode from starting. Open Singularity to keep it active."
+                )
+            }
+            stopSelfSafely()
+            return START_NOT_STICKY
         }
         if (!snap.authenticated || snap.isPaused) {
             stopSelfSafely()
@@ -56,6 +68,14 @@ class SingularityForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        val snap = SingularityRuntime.engine.getStatusSnapshot()
+        if (snap.authenticated && !snap.isPaused) {
+            postAlertNotification(
+                this,
+                "Singularity Background Timeout",
+                "Android paused background mode after its runtime limit. Open Singularity to keep it active."
+            )
+        }
         stopSelfSafely()
     }
 
@@ -126,8 +146,10 @@ class SingularityForegroundService : Service() {
     companion object {
         private const val LIVE_CHANNEL_ID = "singularity_live_channel"
         private const val WIN_CHANNEL_ID = "singularity_win_channel"
+        private const val ALERT_CHANNEL_ID = "singularity_status_channel"
         private const val LIVE_NOTIFICATION_ID = 1007
         private const val WIN_NOTIFICATION_ID = 1008
+        private const val ALERT_NOTIFICATION_ID = 1009
         private const val ACTION_STOP = "com.singularity.mobile.ACTION_STOP_ENGINE"
 
         @Volatile
@@ -196,6 +218,32 @@ class SingularityForegroundService : Service() {
             } catch (_: Exception) {}
         }
 
+        fun postAlertNotification(context: Context, title: String, message: String) {
+            try {
+                ensureNotificationChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val openIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val openPending = PendingIntent.getActivity(
+                    context,
+                    3,
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(title)
+                    .setContentText(message)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .setAutoCancel(true)
+                    .setContentIntent(openPending)
+                    .build()
+                nm.notify(ALERT_NOTIFICATION_ID, notif)
+            } catch (_: Exception) {}
+        }
+
         private fun ensureNotificationChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -221,6 +269,17 @@ class SingularityForegroundService : Service() {
                     description = "Alerts when a payout is accepted"
                 }
                 nm.createNotificationChannel(win)
+            }
+
+            if (nm.getNotificationChannel(ALERT_CHANNEL_ID) == null) {
+                val alerts = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "Singularity Status Alerts",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Alerts when background monitoring pauses or session needs attention"
+                }
+                nm.createNotificationChannel(alerts)
             }
         }
 

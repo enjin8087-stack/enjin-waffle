@@ -526,6 +526,8 @@ export class SingularityEngine {
     this.wsStaleThresholdMs = Math.max(5000, Number(options.wsStaleThresholdMs ?? 25000));
     this.wsHandshakeFailures = 0;
     this.wsHandshakeFailuresB = 0;
+    this.wsAuthClosePending = false;
+    this.wsAuthClosePendingB = false;
     this.wsLastMessage = Date.now();
     this.isReauthenticatingWs = false;
     this.renewalTimer = null;
@@ -823,7 +825,7 @@ export class SingularityEngine {
 
       const token = extractTokenFromResponse(data, res.headers);
       if (!token) {
-        return { ok: false, status: 401, error: 'Login succeeded but no token was returned.' };
+        return { ok: false, status: res.status || 401, error: 'Login succeeded but no token was returned.' };
       }
 
       const cookies = parseSetCookieHeader(res.headers);
@@ -856,11 +858,15 @@ export class SingularityEngine {
     }
 
     this.token = cleanToken;
-    this.cookies = cookies;
+    if (!isRenewal || cookies) {
+      this.cookies = cookies;
+    }
     this.tokenExpiry = extractTokenExpiryMs(cleanToken);
     this.consecutiveErrors = 0;
     this.wsHandshakeFailures = 0;
     this.wsHandshakeFailuresB = 0;
+    this.wsAuthClosePending = false;
+    this.wsAuthClosePendingB = false;
     this.renewalBlockedByAuth = false;
 
     if (!isRenewal) {
@@ -1014,6 +1020,10 @@ export class SingularityEngine {
     this.lastSnapshotFetchAt = 0;
     this.lastRenewalAttemptAt = 0;
     this.renewalBlockedByAuth = false;
+    this.wsHandshakeFailures = 0;
+    this.wsHandshakeFailuresB = 0;
+    this.wsAuthClosePending = false;
+    this.wsAuthClosePendingB = false;
     this.rateLimitCooldownUntil = 0;
     this.serverBackoffUntil = 0;
     this.recentClaimTimestamps = [];
@@ -1419,8 +1429,11 @@ export class SingularityEngine {
     ws.addEventListener('open', () => {
       if ((isA ? this.wsClient : this.wsClientB) !== ws) return;
       this.wsLastMessage = Date.now();
-      if (isA) this.wsHandshakeFailures = 0;
-      else this.wsHandshakeFailuresB = 0;
+      if (isA) {
+        if (!this.wsAuthClosePending) this.wsHandshakeFailures = 0;
+      } else {
+        if (!this.wsAuthClosePendingB) this.wsHandshakeFailuresB = 0;
+      }
       this.log('WS', `Socket [${slot}] connected (0 REST polling)`);
       if (!this.isPaused) {
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'HEALTHY', message: 'Active' });
@@ -1444,6 +1457,15 @@ export class SingularityEngine {
 
     ws.addEventListener('message', (event) => {
       if ((isA ? this.wsClient : this.wsClientB) !== ws) return;
+      if (isA) {
+        if (this.wsAuthClosePending) {
+          this.wsAuthClosePending = false;
+          this.wsHandshakeFailures = 0;
+        }
+      } else if (this.wsAuthClosePendingB) {
+        this.wsAuthClosePendingB = false;
+        this.wsHandshakeFailuresB = 0;
+      }
       this.processWebSocketNotification(event.data, slot);
     });
 
@@ -1453,8 +1475,18 @@ export class SingularityEngine {
       else this.wsHandshakeFailuresB += 1;
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (event) => {
       if ((isA ? this.wsClient : this.wsClientB) !== ws) return;
+      const closeCode = Number(event?.code || 0);
+      if (closeCode === 1008 || closeCode === 4001 || closeCode === 4401 || closeCode === 4403) {
+        if (isA) {
+          this.wsAuthClosePending = true;
+          this.wsHandshakeFailures += 1;
+        } else {
+          this.wsAuthClosePendingB = true;
+          this.wsHandshakeFailuresB += 1;
+        }
+      }
       if (isA) {
         this.wsClient = null;
         clearInterval(this.wsPingTimer);
@@ -1498,6 +1530,7 @@ export class SingularityEngine {
           .then((renewed) => {
             if (renewed) {
               this.wsHandshakeFailures = 0;
+              this.wsAuthClosePending = false;
             } else if (this.token) {
               scheduleReconnect();
             }
@@ -2141,10 +2174,16 @@ export class SingularityEngine {
       this.log('CLAIM:AUTH', `${orderId.slice(0, 8)} HTTP ${statusCode} (${errCode || 'AUTH'}) in ${latency}ms`);
       this.consecutiveErrors += 1;
       this.failedIds.set(orderId, Date.now() + 20000);
-      if (this.consecutiveErrors >= this.maxConsecutiveErrors) {
+      const canRenew = !this.renewalBlockedByAuth && this.username && this.password;
+      if (this.isRenewingToken) {
+        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Refreshing session...' });
+      } else if (this.consecutiveErrors === 1 && canRenew) {
+        this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Refreshing session...' });
+        this.renewTokenOverlapping().catch(() => {});
+      } else if (this.consecutiveErrors >= this.maxConsecutiveErrors) {
         this.pauseEngine('AUTH_FATAL');
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Your session could not be verified. Please contact the developer.' });
-      } else if (!this.renewalBlockedByAuth && this.username && this.password) {
+      } else if (canRenew) {
         this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'INFO', message: 'Refreshing session...' });
         this.renewTokenOverlapping().catch(() => {});
       } else {
@@ -2166,7 +2205,7 @@ export class SingularityEngine {
       this.pivotToNextOrder(orderId);
     }
 
-    if (this.consecutiveErrors >= this.maxConsecutiveErrors && !this.isPaused) {
+    if (this.consecutiveErrors >= this.maxConsecutiveErrors && !this.isPaused && !this.isRenewingToken) {
       this.pauseEngine('CONSECUTIVE_ERRORS');
       this.broadcastSse({ type: 'ENGINE_NOTICE', health: 'FATAL', message: 'Something interrupted the session, so it was paused safely. Please contact the developer.' });
     }

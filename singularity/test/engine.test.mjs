@@ -991,7 +991,7 @@ test('Overlapping token renewal keeps engine LIVE, preserves counters, handles s
     const initialJwt = makeFakeJwt('renew_pc_user', 3600);
     engine.username = 'renew_pc_user';
     engine.password = 'secret-pass';
-    await engine.activateSession(initialJwt);
+    await engine.activateSession(initialJwt, 'sid=old_pc');
     engine.startEngine();
     engine.handleClaimResponse('ord-win-ren01', 20000, 200, '{}', 10, false);
     engine.consecutiveErrors = 2;
@@ -999,10 +999,11 @@ test('Overlapping token renewal keeps engine LIVE, preserves counters, handles s
     assert.equal(engine.sessionWinsCount, 1);
     assert.equal(engine.activeProcessingCount, 1);
 
-    // 3. Successful overlapping renewal keeps engine LIVE and preserves counters/slots
+    // 3. Successful overlapping renewal keeps engine LIVE and preserves counters/slots/cookies
     const renewed = await engine.renewTokenOverlapping();
     assert.equal(renewed, true);
     assert.equal(engine.token, renewedJwt);
+    assert.equal(engine.cookies, 'sid=old_pc');
     assert.equal(engine.isPaused, false);
     assert.equal(engine.sessionWinsCount, 1);
     assert.equal(engine.claimsToday, 1);
@@ -1012,8 +1013,9 @@ test('Overlapping token renewal keeps engine LIVE, preserves counters, handles s
     assert.ok(engine.minutePaceUntil > Date.now());
     assert.ok(events.some((e) => e.type === 'TOKEN_RENEWED'));
 
-    // 4. Fresh manual activateSession (isRenewal=false) still pauses and resets
+    // 4. Fresh manual activateSession (isRenewal=false) still pauses, resets, and clears cookies when null
     await engine.activateSession(initialJwt, null, { isRenewal: false });
+    assert.equal(engine.cookies, null);
     assert.equal(engine.isPaused, true);
     assert.equal(engine.sessionWinsCount, 0);
     assert.equal(engine.activeProcessingCount, 0);
@@ -1220,8 +1222,83 @@ test('WS handshake failures trigger overlapping renewal and fall back to reconne
     assert.equal(engine.wsHandshakeFailures, 0);
     assert.equal(createdSockets.length, 4);
     assert.equal(engine.isPaused, false);
+
+    // 3. Auth close code 1008 without 'error' event (even with intervening 'open') triggers renewal on 2nd close
+    engine.lastRenewalAttemptAt = 0;
+    createdSockets[3].emit('open');
+    createdSockets[3].emit('close', { code: 1008 });
+    assert.equal(engine.wsHandshakeFailures, 1);
+    clearTimeout(engine.wsReconnectTimer);
+    engine.connectSocketSlot('A');
+    createdSockets[4].emit('open');
+    createdSockets[4].emit('close', { code: 4401 });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(renewCalls, 3);
+    assert.equal(engine.wsHandshakeFailures, 0);
+    assert.equal(engine.isPaused, false);
   } finally {
     globalThis.WebSocket = origWebSocket;
     engine.logout();
+  }
+});
+
+test('4-order 401 burst during in-flight renewal keeps engine LIVE and completes with renewed token', async () => {
+  let resolveLogin;
+  const loginGate = new Promise((r) => { resolveLogin = r; });
+  const renewedJwt = makeFakeJwt('burst_renew_pc', 7200);
+  const mockAuth = http.createServer(async (req, res) => {
+    if (req.url === '/api/login') {
+      await loginGate;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ token: renewedJwt }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockAuth.listen(0, '127.0.0.1', resolve));
+  const authPort = mockAuth.address().port;
+
+  const engine = new SingularityEngine({
+    port: 0,
+    targetOrigin: `http://127.0.0.1:${authPort}`,
+    renderUrl: '',
+    sessionFile: null
+  });
+  engine.initHttp2Pool = () => {};
+  engine.initWebSocket = () => {};
+  const events = [];
+  engine.sseClients.add({
+    write(chunk) {
+      if (chunk.startsWith('data: ')) {
+        try { events.push(JSON.parse(chunk.slice(6).trim())); } catch {}
+      }
+    }
+  });
+
+  try {
+    engine.username = 'burst_renew_pc';
+    engine.password = 'secret';
+    await engine.activateSession(makeFakeJwt('burst_renew_pc', 3600), 'sid=keep_pc');
+    engine.startEngine();
+
+    for (let i = 1; i <= 4; i += 1) {
+      engine.handleClaimResponse(`ord-burst-401-${i}`, 20000, 401, JSON.stringify({ error: 'unauthorized' }), 10, false);
+    }
+    assert.equal(engine.isRenewingToken, true);
+    assert.equal(engine.isPaused, false);
+    assert.equal(events.some((e) => e.health === 'FATAL'), false);
+
+    resolveLogin();
+    for (let i = 0; i < 40 && engine.isRenewingToken; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(engine.isPaused, false);
+    assert.equal(engine.consecutiveErrors, 0);
+    assert.equal(engine.token, renewedJwt);
+    assert.equal(engine.cookies, 'sid=keep_pc');
+  } finally {
+    resolveLogin();
+    engine.logout();
+    await new Promise((resolve) => mockAuth.close(resolve));
   }
 });
